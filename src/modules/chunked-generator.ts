@@ -1,4 +1,4 @@
-import { UniversalTTSClient as EdgeTTSClient, OUTPUT_FORMAT, createProsodyOptions } from './tts-client-wrapper';
+import { UniversalTTSClient as EdgeTTSClient, OUTPUT_FORMAT } from './tts-client-wrapper';
 
 // Create a ProsodyOptions class that matches the old API
 class ProsodyOptions {
@@ -9,7 +9,7 @@ class ProsodyOptions {
   }
 }
 import { EdgeTTSPluginSettings } from './settings';
-import { filterFrontmatter, filterMarkdown, checkAndTruncateContent } from '../utils';
+import { filterFrontmatter, filterMarkdown, checkAndTruncateContent, getUtf8ByteSize, splitTextForTTS } from '../utils';
 import { ChunkStatus } from '../ui/ChunkedProgressUI';
 import type { ChunkedProgressManager } from './ChunkedProgressManager';
 import { MP3_GENERATION_LIMITS } from './constants';
@@ -37,83 +37,11 @@ export class ChunkedGenerator {
 
   /**
    * Split text into manageable chunks (max 4096 bytes) while trying to preserve sentence boundaries
+   * 切分逻辑统一在 utils.splitTextForTTS：CJK 感知、字节硬上限，
+   * 保证中文长段落也不会产出被 TTS 拒绝的超限块。
    */
   private static splitTextIntoChunks(text: string): string[] {
-    const maxBytes = ChunkedGenerator.EFFECTIVE_MAX_BYTES;
-    const chunks: string[] = [];
-    let currentChunk = '';
-
-    // Helper function to get byte size of a string
-    const getByteSize = (str: string): number => new Blob([str]).size;
-
-    // Split by paragraphs first to try to maintain logical breaks
-    const paragraphs = text.split(/\n\s*\n/);
-
-    for (const paragraph of paragraphs) {
-      // If a single paragraph is too long, we need to split it further
-      if (getByteSize(paragraph) > maxBytes) {
-        // If we have content in currentChunk, save it first
-        if (currentChunk.trim()) {
-          chunks.push(currentChunk.trim());
-          currentChunk = '';
-        }
-
-        // Split long paragraph by sentences
-        const sentences = paragraph.split(/(?<=[.!?])\s+/);
-
-        for (const sentence of sentences) {
-          if (getByteSize(sentence) > maxBytes) {
-            // If even a single sentence is too long, split by words
-            const words = sentence.split(/\s+/);
-            let wordChunk = '';
-
-            for (const word of words) {
-              const potentialChunk = wordChunk + (wordChunk ? ' ' : '') + word;
-              if (getByteSize(potentialChunk) > maxBytes) {
-                if (wordChunk.trim()) {
-                  chunks.push(wordChunk.trim());
-                }
-                wordChunk = word;
-              } else {
-                wordChunk = potentialChunk;
-              }
-            }
-
-            if (wordChunk.trim()) {
-              currentChunk = wordChunk.trim();
-            }
-          } else {
-            const potentialChunk = currentChunk + (currentChunk ? ' ' : '') + sentence;
-            if (getByteSize(potentialChunk) > maxBytes) {
-              if (currentChunk.trim()) {
-                chunks.push(currentChunk.trim());
-              }
-              currentChunk = sentence;
-            } else {
-              currentChunk = potentialChunk;
-            }
-          }
-        }
-      } else {
-        // Check if adding this paragraph would exceed the limit
-        const potentialChunk = currentChunk + (currentChunk ? '\n\n' : '') + paragraph;
-
-        if (getByteSize(potentialChunk) > maxBytes && currentChunk.trim()) {
-          // Save current chunk and start a new one
-          chunks.push(currentChunk.trim());
-          currentChunk = paragraph;
-        } else {
-          currentChunk = potentialChunk;
-        }
-      }
-    }
-
-    // Add the last chunk if it has content
-    if (currentChunk.trim()) {
-      chunks.push(currentChunk.trim());
-    }
-
-    return chunks.filter(chunk => chunk.trim().length > 0);
+    return splitTextForTTS(text, ChunkedGenerator.EFFECTIVE_MAX_BYTES);
   }
 
   /**
@@ -130,7 +58,7 @@ export class ChunkedGenerator {
       filterMarkdown(filterFrontmatter(text));
 
     // Check byte size instead of character count
-    const byteSize = new Blob([cleanText]).size;
+    const byteSize = getUtf8ByteSize(cleanText);
     return byteSize > ChunkedGenerator.EFFECTIVE_MAX_BYTES;
   }
 
@@ -230,7 +158,7 @@ export class ChunkedGenerator {
           // Trigger progress recalculation
           progressManager.updateState({});
 
-          const tts = new EdgeTTSClient();
+          const tts = new EdgeTTSClient(settings.proxyUrl);
           await tts.setMetadata(voiceToUse, outputFormat);
 
           const readable = tts.toStream(chunk.text, prosodyOptions);
@@ -351,7 +279,7 @@ export class ChunkedGenerator {
         settings.textFiltering
       ) :
       filterMarkdown(filterFrontmatter(text));
-    const byteSize = new Blob([cleanText]).size;
+    const byteSize = getUtf8ByteSize(cleanText);
     return Math.ceil(byteSize / ChunkedGenerator.EFFECTIVE_MAX_BYTES);
   }
 

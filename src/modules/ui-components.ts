@@ -62,23 +62,23 @@ export class UIManager {
     else if (withControls) {
       // Add pause/play button
       const pausePlayButton = createEl('span', { cls: 'edge-tts-status-bar-control' });
-      setTooltip(pausePlayButton, this.audioManager.isPlaybackPaused() ? 'Resume' : 'Pause', { placement: 'top' })
+      setTooltip(pausePlayButton, this.audioManager.isPlaybackPaused() ? '继续' : '暂停', { placement: 'top' })
       setIcon(pausePlayButton, this.audioManager.isPlaybackPaused() ? 'circle-play' : 'circle-pause');
       pausePlayButton.onclick = () => (this.audioManager.isPlaybackPaused() ? this.audioManager.resumePlayback() : this.audioManager.pausePlayback());
       this.statusBarEl.appendChild(pausePlayButton);
 
       // Add stop button
       const stopButton = createEl('span', { cls: 'edge-tts-status-bar-control' });
-      setTooltip(stopButton, 'Stop', { placement: 'top' })
+      setTooltip(stopButton, '停止', { placement: 'top' })
       setIcon(stopButton, 'square');
       stopButton.onclick = () => this.audioManager.stopPlayback();
       this.statusBarEl.appendChild(stopButton);
     } else {
       // Add icon to read note aloud
       const readAloudStatusBar = createEl('span', { cls: 'edge-tts-status-bar-control' });
-      setTooltip(readAloudStatusBar, 'Read note aloud', { placement: 'top' })
+      setTooltip(readAloudStatusBar, '打开语音朗读面板', { placement: 'top' })
       setIcon(readAloudStatusBar, 'audio-lines');
-      readAloudStatusBar.onclick = () => this.plugin.readNoteAloud();
+      readAloudStatusBar.onclick = () => this.plugin.activatePlaybackPanel();
       this.statusBarEl.appendChild(readAloudStatusBar);
     }
   }
@@ -112,20 +112,20 @@ export class UIManager {
 
       // Add tooltip with details
       const taskCount = processingTasks.length + pendingTasks.length;
-      const taskText = taskCount > 1 ? `${taskCount} tasks` : '1 task';
-      setTooltip(container, `Processing TTS: ${taskText}`, { placement: 'top' });
+      const taskText = `${taskCount} 个任务`;
+      setTooltip(container, `正在生成语音：${taskText}`, { placement: 'top' });
     } else if (pendingTasks.length > 0) {
       // Show waiting status for pending tasks
       const progressText = createEl('span', {
         cls: 'edge-tts-status-bar-text',
-        text: 'Waiting...'
+        text: '等待中...'
       });
       container.appendChild(progressText);
 
       // Add tooltip with details
       const taskCount = pendingTasks.length;
-      const taskText = taskCount > 1 ? `${taskCount} tasks` : '1 task';
-      setTooltip(container, `Waiting to process: ${taskText}`, { placement: 'top' });
+      const taskText = `${taskCount} 个任务`;
+      setTooltip(container, `等待处理：${taskText}`, { placement: 'top' });
     }
 
     this.statusBarEl.appendChild(container);
@@ -152,8 +152,8 @@ export class UIManager {
       this.ribbonIconEl.remove();
     }
 
-    this.ribbonIconEl = this.plugin.addRibbonIcon('audio-lines', 'Read note aloud', () => {
-      this.plugin.readNoteAloud();
+    this.ribbonIconEl = this.plugin.addRibbonIcon('audio-lines', '打开语音朗读面板', () => {
+      this.plugin.activatePlaybackPanel();
     });
   }
 
@@ -175,9 +175,10 @@ export class UIManager {
       this.plugin.app.workspace.on('file-menu', (menu: any, file: any) => {
         menu.addItem((item: any) => {
           item
-            .setTitle('Read note aloud')
+            .setTitle('朗读当前笔记')
             .setIcon('audio-lines')
             .onClick(async () => {
+              this.plugin.activatePlaybackPanel();
               this.plugin.readNoteAloud(undefined, undefined, file.path);
             });
         });
@@ -185,16 +186,12 @@ export class UIManager {
         if (this.settings.enableQueueFeature) {
           menu.addItem((item: any) => {
             item
-              .setTitle('Add to playback queue')
+              .setTitle('加入朗读队列')
               .setIcon('list-plus')
               .onClick(async () => {
                 const content = await this.plugin.fileManager.extractFileContent(file.path);
                 if (content) {
                   this.audioManager.addToQueue(content, file.basename);
-                  // Show queue manager if it's not visible
-                  if (this.plugin.queueUIManager && !this.plugin.queueUIManager.getIsQueueVisible()) {
-                    this.plugin.queueUIManager.showQueue();
-                  }
                 }
               });
           });
@@ -204,7 +201,7 @@ export class UIManager {
         if (this.settings.generateMP3 && !Platform.isMobile) {
           menu.addItem((item: any) => {
             item
-              .setTitle('Generate MP3')
+              .setTitle('生成 MP3 音频')
               .setIcon('microphone')
               .onClick(async () => {
                 await this.plugin.generateMP3(undefined, undefined, file.path);
@@ -218,9 +215,10 @@ export class UIManager {
       this.plugin.app.workspace.on('editor-menu', (menu: any, editor: any, view: any) => {
         menu.addItem((item: any) => {
           item
-            .setTitle('Read note aloud')
+            .setTitle('朗读当前笔记/选区')
             .setIcon('audio-lines')
             .onClick(async () => {
+              this.plugin.activatePlaybackPanel();
               this.plugin.readNoteAloud(editor, view);
             });
         });
@@ -228,19 +226,15 @@ export class UIManager {
         if (this.settings.enableQueueFeature) {
           menu.addItem((item: any) => {
             item
-              .setTitle('Add selection to queue')
+              .setTitle('加入朗读队列')
               .setIcon('list-plus')
               .onClick(async () => {
                 const selectedText = editor.getSelection();
-                const noteTitle = view.file?.basename || 'Untitled';
+                const noteTitle = view.file?.basename || '未命名';
                 if (selectedText.trim()) {
-                  this.audioManager.addToQueue(selectedText, `${noteTitle} (selection)`);
+                  this.audioManager.addToQueue(selectedText, `${noteTitle}（选区）`);
                 } else {
                   this.audioManager.addToQueue(editor.getValue(), noteTitle);
-                }
-                // Show queue manager if it's not visible
-                if (this.plugin.queueUIManager && !this.plugin.queueUIManager.getIsQueueVisible()) {
-                  this.plugin.queueUIManager.showQueue();
                 }
               });
           });
@@ -248,8 +242,8 @@ export class UIManager {
 
         menu.addItem((item: any) => {
           item
-            .setTitle('Read from cursor aloud')
-            .setIcon('cursor')
+            .setTitle('从选中处朗读（读到文末）')
+            .setIcon('text-select')
             .onClick(async () => {
               this.plugin.readFromCursor(editor, view);
             });
@@ -259,7 +253,7 @@ export class UIManager {
         if (this.settings.generateMP3 && !Platform.isMobile) {
           menu.addItem((item: any) => {
             item
-              .setTitle('Generate MP3')
+              .setTitle('生成 MP3 音频')
               .setIcon('microphone')
               .onClick(async () => {
                 await this.plugin.generateMP3(editor, view);

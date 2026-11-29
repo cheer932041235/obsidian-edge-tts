@@ -2,7 +2,7 @@ import { Platform } from 'obsidian';
 
 // Environment detection
 const isMobile = Platform.isMobile;
-const isElectron = !isMobile && typeof window !== 'undefined' && (window as any).require;
+const isDesktop = !isMobile;
 
 // Buffer polyfill for mobile environments
 let BufferPolyfill: any;
@@ -41,19 +41,17 @@ if (typeof Buffer === 'undefined' && typeof window !== 'undefined') {
 // Try to load the appropriate entry point for the environment
 let TTSPackage: any;
 try {
-  // Try browser entry point first since it's now truly Node.js-free and works universally
-  try {
-    TTSPackage = require('edge-tts-universal/browser');
-    console.log('Loaded edge-tts-universal/browser (Node.js-free)');
-  } catch (e) {
-    console.warn("Could not load 'edge-tts-universal/browser', trying isomorphic fallback.", e);
+  if (isDesktop) {
+    TTSPackage = require('edge-tts-universal');
+    console.log('Loaded edge-tts-universal main entry point for desktop');
+  } else {
     try {
+      TTSPackage = require('edge-tts-universal/browser');
+      console.log('Loaded edge-tts-universal/browser');
+    } catch (e) {
+      console.warn("Could not load 'edge-tts-universal/browser', trying isomorphic fallback.", e);
       TTSPackage = require('edge-tts-universal/isomorphic');
       console.log('Loaded edge-tts-universal/isomorphic as fallback');
-    } catch (e2) {
-      console.warn("Could not load 'edge-tts-universal/isomorphic', falling back to main entry point.", e2);
-      TTSPackage = require('edge-tts-universal');
-      console.log('Loaded edge-tts-universal main entry point as final fallback');
     }
   }
 } catch (error) {
@@ -90,8 +88,11 @@ export class UniversalTTSClient {
   private CommunicateClass: any;
   private currentVoice?: string;
   private currentFormat?: string;
+  private proxyUrl?: string;
 
-  constructor() {
+  constructor(proxyUrl?: string) {
+    this.proxyUrl = proxyUrl;
+
     if (!TTSPackage) {
       throw new Error('edge-tts-universal package not available');
     }
@@ -132,6 +133,10 @@ export class UniversalTTSClient {
       const communicateOptions: any = {
         voice: this.currentVoice
       };
+
+      if (isDesktop && this.proxyUrl) {
+        communicateOptions.proxy = this.proxyUrl;
+      }
 
       // Add prosody options if provided (IsomorphicCommunicate supports these)
       if (finalProsodyOptions.rate) {
@@ -180,11 +185,25 @@ export class UniversalTTSClient {
         },
 
         isConsuming: false,
+        cancelled: false,
+
+        // 取消流：被新播放顶掉的旧请求必须关掉底层连接，
+        // 否则频繁点击会积累一堆仍在下载的僵尸连接
+        cancel() {
+          if (this.cancelled) return;
+          this.cancelled = true;
+          try {
+            asyncGenerator.return?.(undefined);
+          } catch (e) {
+            // 关闭底层流失败时忽略
+          }
+        },
 
         async consumeAsyncGenerator() {
           this.isConsuming = true;
           try {
             for await (const chunk of asyncGenerator) {
+              if (this.cancelled) break;
               if (chunk.type === 'audio' && chunk.data) {
                 // Handle Buffer/ArrayBuffer differences between environments
                 let audioData: Uint8Array;
@@ -203,10 +222,12 @@ export class UniversalTTSClient {
                 this.emit('data', audioData);
               }
             }
-            this.emit('end');
+            if (!this.cancelled) this.emit('end');
           } catch (error) {
-            console.error('TTS stream: error consuming generator:', error);
-            this.emit('error', error);
+            if (!this.cancelled) {
+              console.error('TTS stream: error consuming generator:', error);
+              this.emit('error', error);
+            }
           }
         }
       };

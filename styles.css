@@ -33,6 +33,206 @@
 	font-weight: 500;
 }
 
+.edge-tts-panel-container {
+	padding: 0;
+}
+
+.edge-tts-panel {
+	padding: 18px;
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+
+.edge-tts-panel-header {
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: 12px;
+	padding-bottom: 12px;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.edge-tts-panel-header h2 {
+	margin: 0 0 4px;
+	font-size: 20px;
+}
+
+.edge-tts-panel-header p {
+	margin: 0;
+	color: var(--text-muted);
+	font-size: 12px;
+}
+
+.edge-tts-panel-badge {
+	padding: 4px 8px;
+	border-radius: 999px;
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+.edge-tts-panel-badge.is-playing {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.edge-tts-panel-badge.is-loading {
+	background: var(--background-modifier-success);
+	color: var(--text-normal);
+}
+
+.edge-tts-panel-card {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 12px;
+	padding: 12px;
+	background: var(--background-primary);
+}
+
+.edge-tts-panel-label {
+	color: var(--text-muted);
+	font-size: 12px;
+	margin-bottom: 6px;
+}
+
+.edge-tts-panel-note-title {
+	font-weight: 600;
+	line-height: 1.5;
+}
+
+.edge-tts-panel-row {
+	display: flex;
+	justify-content: space-between;
+	color: var(--text-muted);
+	font-size: 12px;
+	margin-bottom: 8px;
+}
+
+.edge-tts-panel-progress {
+	width: 100%;
+	height: 8px;
+	cursor: pointer;
+}
+
+.edge-tts-panel-segment {
+	color: var(--text-faint);
+}
+
+.edge-tts-panel-now-playing {
+	margin-top: 10px;
+	padding-top: 10px;
+	border-top: 1px dashed var(--background-modifier-border);
+}
+
+.edge-tts-panel-now-playing .edge-tts-panel-note-title {
+	color: var(--interactive-accent);
+}
+
+.edge-tts-panel-speed {
+	width: 100%;
+}
+
+.edge-tts-panel-voice {
+	width: 100%;
+}
+
+.edge-tts-panel-audition {
+	padding: 2px 12px;
+	font-size: 11px;
+	border-radius: 8px;
+	cursor: pointer;
+}
+
+.edge-tts-panel-speed-presets {
+	display: flex;
+	gap: 6px;
+	margin-top: 8px;
+}
+
+.edge-tts-panel-speed-preset {
+	flex: 1;
+	min-height: 24px;
+	padding: 2px 0;
+	font-size: 11px;
+	border-radius: 8px;
+	cursor: pointer;
+}
+
+.edge-tts-panel-speed-preset.is-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.edge-tts-panel-button:disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+}
+
+.edge-tts-panel-button.is-active {
+	border-color: var(--interactive-accent);
+	color: var(--interactive-accent);
+}
+
+/* 朗读跟随高亮：编辑视图与阅读视图共用（CSS Custom Highlight API） */
+::highlight(edge-tts-reading) {
+	background-color: rgba(255, 196, 0, 0.38);
+	color: inherit;
+}
+
+.edge-tts-panel-actions,
+.edge-tts-panel-controls {
+	display: grid;
+	grid-template-columns: 1fr;
+	gap: 8px;
+}
+
+.edge-tts-panel-controls {
+	grid-template-columns: 1fr 1fr;
+}
+
+.edge-tts-panel-button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	min-height: 36px;
+	border-radius: 10px;
+}
+
+.edge-tts-panel-button.primary {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.edge-tts-panel-button.danger {
+	color: var(--text-error);
+}
+
+.edge-tts-panel-button-icon {
+	display: inline-flex;
+	align-items: center;
+}
+
+.edge-tts-panel-tips {
+	color: var(--text-muted);
+	font-size: 12px;
+	line-height: 1.6;
+	background: var(--background-secondary);
+	border-radius: 12px;
+	padding: 12px;
+}
+
+.edge-tts-panel-tips div {
+	color: var(--text-normal);
+	font-weight: 600;
+	margin-bottom: 4px;
+}
+
+.edge-tts-panel-tips p {
+	margin: 0;
+}
+
 .edge-tts-status-bar-control {
 	background: none;
 	border: none;
@@ -406,11 +606,6 @@
 	display: flex;
 	align-items: center;
 	gap: 8px;
-}
-
-.queue-header-title-section .obsidian-icon {
-	/* If ObsidianIcon is used directly */
-	/* Style for icon in header title if needed */
 }
 
 .queue-header-title {

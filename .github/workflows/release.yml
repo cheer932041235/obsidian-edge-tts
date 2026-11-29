@@ -1,33 +1,35 @@
 name: Release Obsidian plugin
 
 on:
-    push:
-        tags:
-            - "*"
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Release tag (matching manifest.json version, e.g. 3.8.1)"
+                required: true
 
 jobs:
     build:
         runs-on: ubuntu-latest
 
         steps:
-            - uses: actions/checkout@v3
+            - uses: actions/checkout@v4
 
             - name: Use Node.js
-              uses: actions/setup-node@v3
+              uses: actions/setup-node@v4
               with:
                   node-version: "20.x"
 
-            - name: Build plugin
+            - name: Build and test plugin
               run: |
-                  npm install
+                  npm ci
+                  npm test
                   npm run build
 
             - name: Create release
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
               run: |
-                  tag="${GITHUB_REF#refs/tags/}"
-
+                  tag="${{ github.event.inputs.tag }}"
                   gh release create "$tag" \
                     --title="$tag" \
                     --draft \

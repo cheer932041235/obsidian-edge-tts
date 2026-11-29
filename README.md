@@ -1,107 +1,65 @@
-> [!IMPORTANT]
-> Microsoft has been inconsistent in their servers allowing for the work-around we use to get free text-to-speech starting around December 17th, 2025
->
-> If you're reading this, it's possible the servers are down again. Please know that it's very likely I'm already aware.
->
-> I will update here should we end up in a situation where we know whether or not these periods of downtime are the shape of things to come or just a blip.
->
-> https://github.com/travisvn/obsidian-edge-tts/issues/92#issuecomment-3673821661 
+# Obsidian Edge TTS 中文朗读（疏锦行定制版）
 
-# Obsidian Edge TTS Plugin 🗣️
+把 Obsidian 笔记变成"有声书"的语音朗读插件：右侧一个全中文控制面板，选中哪里读哪里，读到哪里高亮到哪里。基于 [travisvn/obsidian-edge-tts](https://github.com/travisvn/obsidian-edge-tts) 深度定制，语音来自微软 Edge「大声朗读」接口，免费、无需任何 API Key。
 
-<p align="center">
-	<a href="https://github.com/travisvn/obsidian-edge-tts">
-		<img src="https://img.shields.io/github/stars/travisvn/obsidian-edge-tts?style=social" alt="GitHub stars"></a>
-	<a href="https://tts.travisvn.com/obsidian" target="_blank">
-    <img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=%23483699&label=downloads&query=%24%5B%27edge-tts%27%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json" alt="Obsidian downloads"></a>
-	<a href="https://github.com/travisvn/obsidian-edge-tts/releases">
-		<img src="https://img.shields.io/github/v/release/travisvn/obsidian-edge-tts" alt="GitHub release"></a>
-	<a href="https://github.com/travisvn/obsidian-edge-tts/issues">
-	  <img src="https://img.shields.io/github/issues/travisvn/obsidian-edge-tts" alt="GitHub issues"></a>
-	<img src="https://img.shields.io/github/last-commit/travisvn/obsidian-edge-tts?color=red" alt="GitHub last commit">
-	<a href="https://discord.gg/GkFbBCBqJ6" target="_blank">
-    <img src="https://img.shields.io/badge/Discord-Voice_AI_%26_TTS_Tools-blue?logo=discord&logoColor=white" alt="Discord">
-  </a>
-</p>
+## 功能一览
 
-<h1 align="center">Free high-quality text-to-speech (narration) in Obsidian</h1>
+**朗读控制（右侧面板）**
 
-## Overview
+- **朗读当前笔记/选区**：有选区只读选区，无选区读整篇。
+- **从选中处朗读**：在正文任意位置选中几个字，从那里一直读到文末。编辑视图、阅读视图都支持（阅读视图通过渲染层选区回原文定位）。
+- 暂停/继续、前进/后退 10 秒、停止；进度条可点击跳转。
+- 长笔记自动分段流式播放：首段加速生成（约 1–3 秒开播），后续段落边播边生成，面板显示"第 x/y 段"。
 
-The **Obsidian Edge TTS Plugin** is a community plugin for [Obsidian](https://obsidian.md/) that allows you to read your notes aloud using Microsoft's Edge TTS API. It supports a variety of voices and locales, making it an excellent tool for users who want to listen to their notes while multitasking or to improve accessibility.
+**朗读跟随高亮**
 
-## Features
+- 正在朗读的句子以黄色底纹标出，页面自动平滑滚动跟随；两种视图均可用。
+- 面板与设置页均有开关；位置按语速比例估算，可能有少量偏差。
 
--   **🔥 NEW: Native Mobile Support** - Now works on both Obsidian Desktop and Obsidian Mobile (iOS/Android)
--   Read selected text or entire notes aloud
--   Choose from a list of top voices or specify a custom voice
--   Adjust playback speed of voice over
--   Toggle optional notices for playback status
--   Option to generate mp3 file and embed it directly in note
--   **Playback queue**: Add multiple notes to a queue for continuous playback with loop and auto-scroll options
--   Listen to voice samples before selecting a voice (via [tts.travisvn.com](https://tts.travisvn.com))
+**语速与音色**
 
-## Installation
+- 语速 0.5–2.0x 实时调节（滑块 + 0.8/1.0/1.2/1.5 快捷档），播放中调整立即生效、不需重新生成。
+- 面板内直接切换音色并可**试听**；内置 8 个精选中文音色（推荐「云健」——影视解说同款质感）。播放中切音色会自动从当前句用新声音续播。
 
-[Install Obsidian plugin](https://tts.travisvn.com/obsidian)
+**其他**
 
-1. Open Obsidian
-2. Go to **Settings** → **Community Plugins**
-3. Search for **Edge TTS**
-4. Click **Install** and then **Enable**
+- 朗读队列（多篇笔记排队连播）、睡眠定时（15/30/60 分钟）。
+- 导出 MP3（桌面端）：长文自动分段生成合并；注意导出会把当前语速固化进文件。
+- 支持 HTTP 代理（设置页 `proxyUrl`，默认留空直连；桌面端如使用 Clash 等代理可填写如 `http://127.0.0.1:7897`）。
 
-Alternatively, you can manually download the latest release from [GitHub Releases](https://github.com/travisvn/obsidian-edge-tts/releases)
+## 安装
 
-## Usage
+### 方式一：下载 Release（推荐）
 
--   Open the note you want to read aloud (or select the text)
--   Use the **Read note aloud** command from the command palette
-    -   _or_ Click the ribbon icon (if enabled)
-    -   _or_ Playback button in the status bar — this both starts a narration and then allows you to pause or resume once it's started
-    -   _or_ Right-click on a file and select `Read note aloud`
--   Right-click on a file and select `Add to playback queue` to queue multiple notes for continuous playback
--   Right-click on a file and select `Generate MP3` to save the narration to an mp3 and embed it in the note (if enabled).
--   Use the **Show floating playback controls** command from the command palette to open the player if it has been closed. This command is idempotent, meaning if the player is already open, it won't do anything.
--   Use the **Reset floating player position** command to move the player back to its default bottom-right screen position.
+1. 前往 [Releases](https://github.com/cheer932041235/obsidian-edge-tts/releases) 下载最新版本的 `main.js`、`manifest.json`、`styles.css`。
+2. 在你的 Obsidian 知识库中新建目录 `<vault>/.obsidian/plugins/edge-tts/`，将上述 3 个文件放进去。
+3. 在 Obsidian「设置 → 第三方插件」中刷新并启用 **Edge TTS 中文朗读**。
 
-## Settings
+> 也支持使用 [BRAT](https://github.com/TfTHacker/obsidian42-brat) 插件添加仓库 `cheer932041235/obsidian-edge-tts` 安装。
 
-To access the plugin settings:
+### 方式二：从源码构建
 
-1. Go to **Settings** → **Community Plugins** → **Edge TTS**.
-2. Configure the following options:
+```bash
+npm install
+npm run build
+# 把 main.js、manifest.json、styles.css 复制到
+# <vault>/.obsidian/plugins/edge-tts/ 目录，然后在 Obsidian 里重载插件
+```
 
-    - **Select voice**: Choose from a list of top voices.
-    - **Custom voice**: Manually enter a custom voice.
-    - **Playback speed**: Adjust playback speed multiplier.
-    - **Show notices**: Toggle notices for playback status and errors.
-    - **Show status bar button**: Toggle playback button in status bar.
-    - **Disable floating playback controls**: Hides the floating player during audio playback. If you close the player using the 'X' button, you can reopen it using the "Show floating playback controls" command.
-    - **Enable replay option**: Keeps the playback controls open after audio finishes to allow replaying.
-    - **Enable queue feature**: Toggle the playback queue functionality for continuous playback of multiple notes.
-    - **Generate MP3**: Toggle settings related to the `Generate MP3` menu option.
-    - **Voice Samples**: Visit [tts.travisvn.com](https://tts.travisvn.com) to sample available voices.
+## 使用提示
 
-    ![Obsidian Edge TTS Plugin Settings Screenshot](https://xx95vnikv6.ufs.sh/f/MMMHiQ1TQaBocgGqdi5Yrp8QZkBUquOFL65GVCWh4za1Ij2l)
+- 想从中间某处开始听：**选中那里的几个字**再点"从选中处朗读"——选区比光标可靠得多（阅读视图下必须用选区定位）。
+- 前进/后退 10 秒只在当前段内生效（长文是分段音频）。
+- 朗读失败时可根据提示检查网络或代理设置。
 
-<h1 align="center">If you like this project, please <a href="https://github.com/travisvn/obsidian-edge-tts" target="_blank">give it a star on GitHub</a> ⭐️</h1>
+## 开发
 
-## ✨ _New_ Mobile Option 📱
+- 代码架构、核心设计决策（**改代码前必读**）、测试与发布流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+- 3.8.1 修复桌面端朗读一直加载的问题。旧合成地址返回 HTTP 403，现已切换到新地址，握手被拒或超时时会结束等待。桌面依赖的改动集中在 `scripts/edge-read-aloud.mjs`。
+- 在 Windows 的 Obsidian 1.15.0 中使用现有代理试听云扬音色。约 7 秒的音频完整播完，Windows 默认输出设备在播放期间检测到音频信号。
+- 用 `npm test` 运行 37 项测试，覆盖文本切分、朗读高亮和连接错误等回归场景。
+- 用 `npm run verify:playback` 验证直连和代理能否生成音频。生成的 MP3 位于 `work/`。
 
-Create audio narration for your Obsidian notes through our free mobile app
+## 致谢与许可
 
-<p align="center">
-	<a href="https://play.google.com/store/apps/details?id=app.readaloudai" target="_blank">
-		<img src="/src/assets/google-play-badge.svg" alt="Get it on Google Play" width="175">
-	</a> 
-	<a href="https://apps.apple.com/app/id6743985203" target="_blank">
-		<img src="/src/assets/app-store-badge.svg" alt="Download on the App Store" width="160">
-	</a>
-</p>
-
--   Available on **iOS** and **Android**
--   Usage:
-    -   Use the "share" functionality on any given note
-    -   Select `Read Aloud AI` from the native mobile share menu
-    -   Your markdown will be imported from the shared file and formatted like in the Obsidian desktop plugin
-    -   Narration will playback instantly, and you can export the `.mp3` generated back into Obsidian
+上游项目：[travisvn/obsidian-edge-tts](https://github.com/travisvn/obsidian-edge-tts)（AGPL-3.0）。本定制版沿用 AGPL-3.0 许可。

@@ -139,7 +139,7 @@ export class TTSEngine {
     this.tasks.set(taskId, task);
 
     try {
-      const tts = new EdgeTTSClient();
+      const tts = new EdgeTTSClient(this.settings.proxyUrl);
       await tts.setMetadata(task.voice, task.outputFormat);
 
       const prosodyOptions = new ProsodyOptions();
@@ -282,7 +282,7 @@ export class TTSEngine {
 
       const voiceToUse = this.settings.customVoice.trim() || this.settings.selectedVoice;
 
-      const tts = new EdgeTTSClient();
+      const tts = new EdgeTTSClient(this.settings.proxyUrl);
       await tts.setMetadata(voiceToUse, OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS);
 
       const prosodyOptions = new ProsodyOptions();

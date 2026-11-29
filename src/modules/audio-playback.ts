@@ -1,7 +1,7 @@
 import { EdgeTTSPluginSettings } from './settings';
-import { Notice, Platform } from 'obsidian';
-import { UniversalTTSClient as EdgeTTSClient, OUTPUT_FORMAT, createProsodyOptions } from './tts-client-wrapper';
-import { filterFrontmatter, filterMarkdown, shouldShowNotices, checkAndTruncateContent, toArrayBuffer } from '../utils';
+import { MarkdownView, Notice, Platform } from 'obsidian';
+import { UniversalTTSClient as EdgeTTSClient, OUTPUT_FORMAT } from './tts-client-wrapper';
+import { filterFrontmatter, filterMarkdown, shouldShowNotices, checkAndTruncateContent, toArrayBuffer, getUtf8ByteSize, splitTextForTTS, splitIntoSentencePieces } from '../utils';
 import { ChunkedGenerator } from './chunked-generator';
 
 // Create a ProsodyOptions class that matches the old API
@@ -33,6 +33,30 @@ export class AudioPlaybackManager {
   // Auto-pause functionality
   private wasPlayingBeforeBlur = false;
 
+  // 用户显式暂停的意图（分段间隙里音频本来就停着，必须靠它区分"用户要停"和"正在换段"）
+  private userPaused = false;
+  // 分段间隙按了暂停后，下一段已加载完毕、等待用户点"继续"
+  private chunkWaitingForResume = false;
+  // 是否存在进行中的播放会话（包含生成中、分段间隙等音频元素暂停着的中间态）
+  private sessionActive = false;
+  // 正在朗读的内容标题（面板"正在朗读"显示用）
+  private nowPlayingTitle: string | null = null;
+  // 活跃的 TTS 流：停止/顶掉时统一取消，避免僵尸连接积累
+  private activeStreams = new Set<{ cancel: () => void }>();
+  // 挂在共享 audio 元素上的一次性监听器登记表：停止时统一摘除，
+  // 否则上一轮的 error 监听器会被"清空 src"误触发，劫持播放器
+  private transientAudioListeners: Array<{ event: string; handler: EventListener }> = [];
+  // 队列自动接续的定时器（段间 1 秒），停止时必须取消
+  private queueAdvanceTimeout: number | null = null;
+
+  // 朗读跟随高亮：当前朗读的净文本、分段文本及各段在净文本中的偏移
+  private spokenText: string | null = null;
+  private spokenChunkTexts: string[] | null = null;
+  private spokenChunkOffsets: number[] = [];
+  private spokenSourceView: MarkdownView | null = null;
+  private playbackTextReadyCallback?: (text: string, view: MarkdownView | null) => void;
+  private spokenProgressCallback?: (offset: number) => void;
+
   // Playback queue functionality
   private playbackQueue: Array<{ text: string, title?: string }> = [];
   private currentQueueIndex = -1;
@@ -51,7 +75,14 @@ export class AudioPlaybackManager {
   private isAppendingBuffer = false; // To manage sequential appends to SourceBuffer
   private isStreamingWithMSE = false;
   private isSwitchingToFullFile = false;
+  private hasStartedCurrentPlayback = false;
   private streamedPlaybackTimeBeforeSwitch = 0;
+  private isProgressiveChunkPlayback = false;
+  private progressiveChunkBuffers: Array<Uint8Array | null | undefined> = [];
+  private progressiveGenerationDone = false;
+  private progressivePlaybackIndex = 0;
+  private progressiveTotalChunks = 0;
+  private progressiveObjectUrl: string | null = null;
 
   // Queue change notification callback
   private queueChangeCallback?: () => void;
@@ -80,6 +111,12 @@ export class AudioPlaybackManager {
     this.app = app;
     this.audioElement = new Audio();
     this.audioElement.preload = 'auto';
+    // 变速播放时保持音调不变
+    try {
+      (this.audioElement as HTMLAudioElement & { preservesPitch: boolean }).preservesPitch = true;
+    } catch (e) {
+      // 部分内核不支持，忽略
+    }
     this.setupAudioEventListeners();
     this.setupAutoPauseListeners();
     this.initializeMediaSession();
@@ -122,6 +159,16 @@ export class AudioPlaybackManager {
 
     this.audioElement.ontimeupdate = () => {
       if (!this.settings.disablePlaybackControlPopover) {
+        if (this.isStreamingWithMSE && !this.hasStartedCurrentPlayback) {
+          this.updateFloatingPlayerCallback({
+            currentTime: this.audioElement.currentTime,
+            duration: Infinity,
+            isPlaying: false,
+            isLoading: true,
+          });
+          this.updateMediaSessionPosition();
+          return;
+        }
         this.updateFloatingPlayerCallback({
           currentTime: this.audioElement.currentTime,
           duration: this.isStreamingWithMSE && !this.mediaSource?.duration ? Infinity : this.audioElement.duration, // Handle MSE duration
@@ -131,9 +178,16 @@ export class AudioPlaybackManager {
       }
       // Update Media Session position for system controls
       this.updateMediaSessionPosition();
+      // 朗读跟随高亮：按播放进度估算当前朗读位置
+      this.notifySpokenProgress();
     };
 
     this.audioElement.onended = () => {
+      if (this.isProgressiveChunkPlayback) {
+        void this.playNextProgressiveChunk(this.currentPlaybackId);
+        return;
+      }
+
       if (this.isStreamingWithMSE && this.mediaSource && this.mediaSource.readyState === 'ended') {
         // This is the end of the MSE stream, before switching to the full file.
         // The actual "finished reading" will happen after the full file plays or if no switch occurs.
@@ -156,12 +210,11 @@ export class AudioPlaybackManager {
       }
 
       // Original onended logic (for when playing the full MP3 file)
-      if (shouldShowNotices(this.settings)) new Notice('Finished reading aloud.');
+      if (shouldShowNotices(this.settings)) new Notice('朗读完成。');
 
       // Check if we should play next item in queue
       if (this.isPlayingFromQueue) {
-        // Small delay before playing next item
-        setTimeout(() => this.playNextInQueue(), 1000);
+        this.scheduleQueueAdvance();
         return;
       }
 
@@ -177,12 +230,25 @@ export class AudioPlaybackManager {
           });
         }
       } else {
+        this.cleanupTemporaryAudioFile();
         this.resetPlaybackStateAndHidePlayer();
         this.updateStatusBarCallback(false);
       }
     };
 
     this.audioElement.onpause = () => {
+      if (this.isStreamingWithMSE && !this.hasStartedCurrentPlayback && !this.isSwitchingToFullFile) {
+        this.updateStatusBarCallback(true);
+        if (!this.settings.disablePlaybackControlPopover) {
+          this.updateFloatingPlayerCallback({
+            currentTime: this.audioElement.currentTime,
+            duration: Infinity,
+            isPlaying: false,
+            isLoading: true,
+          });
+        }
+        return;
+      }
       this.isPaused = true; // isPaused is critical for our logic
       this.updateStatusBarCallback(true);
       if (!this.settings.disablePlaybackControlPopover) {
@@ -201,6 +267,7 @@ export class AudioPlaybackManager {
     };
 
     this.audioElement.onplay = () => {
+      this.hasStartedCurrentPlayback = true;
       this.isPaused = false;
       // isLoading state is handled by the updateFloatingPlayerCallback
       this.updateStatusBarCallback(true);
@@ -237,6 +304,42 @@ export class AudioPlaybackManager {
     // This needs to be added when sourceBuffer is created.
   }
 
+  private cleanupTemporaryAudioFile(): void {
+    this.fileManager.cleanupTempAudioFile().catch(error => console.error('Error cleaning up temporary audio file:', error));
+  }
+
+  private registerStream(stream: { cancel?: () => void; on?: (event: string, cb: (...args: any[]) => void) => void }): void {
+    if (!stream || typeof stream.cancel !== 'function' || typeof stream.on !== 'function') return;
+    const entry = stream as { cancel: () => void; on: (event: string, cb: (...args: any[]) => void) => void };
+    this.activeStreams.add(entry);
+    const remove = () => this.activeStreams.delete(entry);
+    entry.on('end', remove);
+    entry.on('error', remove);
+  }
+
+  private cancelActiveStreams(): void {
+    for (const stream of this.activeStreams) {
+      try {
+        stream.cancel();
+      } catch (e) {
+        // 取消失败忽略
+      }
+    }
+    this.activeStreams.clear();
+  }
+
+  private addTransientAudioListener(event: string, handler: EventListener): void {
+    this.audioElement.addEventListener(event, handler, { once: true });
+    this.transientAudioListeners.push({ event, handler });
+  }
+
+  private clearTransientAudioListeners(): void {
+    for (const { event, handler } of this.transientAudioListeners) {
+      this.audioElement.removeEventListener(event, handler);
+    }
+    this.transientAudioListeners = [];
+  }
+
   private setupAutoPauseListeners(): void {
     // Auto-pause when user switches away from Obsidian
     window.addEventListener('blur', () => {
@@ -247,7 +350,8 @@ export class AudioPlaybackManager {
     });
 
     window.addEventListener('focus', () => {
-      if (this.settings.autoPauseOnWindowBlur && this.wasPlayingBeforeBlur && this.audioElement.paused) {
+      // 需确认音频源仍在（期间没有被停止），否则会对空源调 play() 报错
+      if (this.settings.autoPauseOnWindowBlur && this.wasPlayingBeforeBlur && this.audioElement.paused && this.audioElement.src) {
         this.wasPlayingBeforeBlur = false;
         this.resumePlayback();
       }
@@ -437,7 +541,7 @@ export class AudioPlaybackManager {
     if (this.isPlayingFromQueue && this.currentQueueIndex >= 0 && this.playbackQueue[this.currentQueueIndex]) {
       return this.playbackQueue[this.currentQueueIndex].title || 'Queue Item';
     }
-    return 'Edge TTS Audio';
+    return this.nowPlayingTitle || 'Edge TTS Audio';
   }
 
   /**
@@ -480,7 +584,7 @@ export class AudioPlaybackManager {
         this.isAppendingBuffer = false;
         // Potentially stop playback or signal an error to the user
         this.stopPlaybackInternal(); // Stop playback if we can't buffer anymore
-        if (this.settings.showNotices) new Notice('Audio buffer limit reached. Playback stopped.');
+        if (this.settings.showNotices) new Notice('音频缓冲达到上限，已停止播放。');
         return;
       }
       this.isAppendingBuffer = false;
@@ -504,20 +608,26 @@ export class AudioPlaybackManager {
    * Start text-to-speech playback
    * @param selectedText Text to read aloud
    */
-  async startPlayback(selectedText: string): Promise<void> {
+  async startPlayback(selectedText: string, title?: string, options?: { fromQueue?: boolean; sourceView?: MarkdownView | null }): Promise<void> {
     // 1. Stop any existing playback and clean up resources
     this.stopPlaybackInternal(); // This also resets MSE vars and currentPlaybackId
     this.currentPlaybackId++; // Create a new ID for this playback attempt
     const activePlaybackAttemptId = this.currentPlaybackId;
+    this.sessionActive = true;
+    this.nowPlayingTitle = title ?? null;
+    // 手动开始新播放会退出队列模式，避免读完后意外跳进队列继续播
+    this.isPlayingFromQueue = options?.fromQueue ?? false;
 
     // Check if we should use MSE or fallback approach
-    const useMSE = this.isMSESupported();
+    const useMSE = false;
     this.isStreamingWithMSE = useMSE;
 
     this.isPaused = false; // Reset isPaused for the new playback session
+    this.hasStartedCurrentPlayback = false;
     this.completeMp3BufferArray = [];
     this.mseAudioQueue = [];
     this.isAppendingBuffer = false;
+    this.setPlaybackSpeed(this.settings.playbackSpeed);
 
     // 2. Update UI to show loading state immediately
     if (!this.settings.disablePlaybackControlPopover) {
@@ -531,42 +641,51 @@ export class AudioPlaybackManager {
 
     // 3. Validate and clean text
     if (!selectedText.trim()) {
-      if (shouldShowNotices(this.settings)) new Notice('No text selected or available.');
+      if (shouldShowNotices(this.settings)) new Notice('没有可朗读的文本。');
       if (!this.settings.disablePlaybackControlPopover) this.hideFloatingPlayerCallback();
       this.isStreamingWithMSE = false; // Reset flag
+      this.sessionActive = false;
+      this.nowPlayingTitle = null;
       return;
     }
     let cleanText = this.settings ? filterMarkdown(filterFrontmatter(selectedText), this.settings.textFiltering, this.settings.symbolReplacement) : filterMarkdown(filterFrontmatter(selectedText));
     if (!cleanText.trim()) {
-      if (this.settings.showNotices) new Notice('No readable text after filtering.');
+      if (this.settings.showNotices) new Notice('过滤后没有可朗读的文本（内容可能全是代码、图片等被过滤的元素）。');
       if (!this.settings.disablePlaybackControlPopover) this.hideFloatingPlayerCallback();
       this.isStreamingWithMSE = false; // Reset flag
+      this.sessionActive = false;
+      this.nowPlayingTitle = null;
       return;
     }
 
     // 3.4 Apply content limits and truncate if necessary
     const truncationResult = checkAndTruncateContent(cleanText);
     if (truncationResult.wasTruncated) {
-      const limitValue = truncationResult.truncationReason === 'words' ? '2,500 words' : '15,000 characters';
+      const limitValue = truncationResult.truncationReason === 'words' ? '2500 词' : '15000 字符';
 
       if (shouldShowNotices(this.settings)) {
         new Notice(
-          `Content exceeds playback limit (${limitValue}). ` +
-          `Playing first ${truncationResult.finalWordCount.toLocaleString()} words ` +
-          `(${truncationResult.finalCharCount.toLocaleString()} characters). ` +
-          `Original content had ${truncationResult.originalWordCount.toLocaleString()} words.`,
-          8000 // Show notice for 8 seconds
+          `内容超过单次播放上限（${limitValue}），本次仅朗读前 ${truncationResult.finalWordCount.toLocaleString()} 词` +
+          `（${truncationResult.finalCharCount.toLocaleString()} 字符），原文共 ${truncationResult.originalWordCount.toLocaleString()} 词。`,
+          8000
         );
         new Notice(
-          `For now, select the next part of the text to play, right click, and select Read note aloud`,
-          10000 // Show notice for 10 seconds
+          '可选中后续部分文字，再点击"朗读当前笔记/选区"继续收听。',
+          10000
         );
       }
     }
     cleanText = truncationResult.content;
 
+    // 朗读跟随高亮：记录本次朗读的净文本与来源视图
+    this.spokenText = cleanText;
+    this.spokenChunkTexts = null;
+    this.spokenChunkOffsets = [];
+    this.spokenSourceView = options?.sourceView ?? null;
+    this.playbackTextReadyCallback?.(cleanText, options?.sourceView ?? null);
+
     // 3.5 Check if text exceeds 4096 byte limit and chunk if necessary
-    const textByteSize = new Blob([cleanText]).size;
+    const textByteSize = getUtf8ByteSize(cleanText);
     const MAX_TTS_BYTES = 4096 - 100; // Safety buffer for encoding differences
 
     if (textByteSize > MAX_TTS_BYTES) {
@@ -607,6 +726,7 @@ export class AudioPlaybackManager {
             const playPromise = this.audioElement.play();
             if (playPromise !== undefined) {
               playPromise.then(_ => {
+                this.hasStartedCurrentPlayback = true;
                 // Playback started
                 if (this.currentPlaybackId === activePlaybackAttemptId && !this.settings.disablePlaybackControlPopover) {
                   this.updateFloatingPlayerCallback({
@@ -618,7 +738,7 @@ export class AudioPlaybackManager {
                 }
               }).catch(error => {
                 console.error("Error starting MSE playback:", error);
-                if (this.settings.showNotices) new Notice('Error starting audio playback.');
+                if (this.settings.showNotices) new Notice('启动音频播放失败。');
                 this.stopPlaybackInternal();
               });
             }
@@ -628,7 +748,7 @@ export class AudioPlaybackManager {
 
         this.sourceBuffer.addEventListener('error', (ev) => {
           console.error('SourceBuffer error', ev);
-          if (this.settings.showNotices) new Notice('Audio playback error (SourceBuffer).');
+          if (this.settings.showNotices) new Notice('音频播放出错（SourceBuffer）。');
           this.stopPlaybackInternal();
         });
 
@@ -637,7 +757,7 @@ export class AudioPlaybackManager {
 
       } catch (e) {
         console.error('Error setting up MediaSource SourceBuffer:', e);
-        if (this.settings.showNotices) new Notice('Failed to initialize audio stream.');
+        if (this.settings.showNotices) new Notice('音频流初始化失败。');
         this.stopPlaybackInternal();
       }
     });
@@ -670,27 +790,27 @@ export class AudioPlaybackManager {
   private async processTTSStream(cleanText: string, activePlaybackAttemptId: number, outputFormat: string, useMSE: boolean): Promise<void> {
     try {
       if (this.settings.showNotices) {
-        new Notice(useMSE ? 'Starting audio stream...' : 'Generating audio...');
+        new Notice(useMSE ? '正在启动音频流...' : '正在生成语音...');
       }
       this.updateStatusBarCallback(true);
 
-      const tts = new EdgeTTSClient();
+      const tts = new EdgeTTSClient(this.settings.proxyUrl);
       const voiceToUse = this.settings.customVoice.trim() || this.settings.selectedVoice;
       await tts.setMetadata(voiceToUse, outputFormat);
 
       const prosodyOptions = new ProsodyOptions();
-      prosodyOptions.rate = this.settings.playbackSpeed;
+      // 语速统一由 audioElement.playbackRate 控制；这里不再让 TTS 引擎变速，
+      // 否则两处叠乘（如 0.9 × 0.9 ≈ 0.81）导致实际语速与面板显示不符
+
 
       const readable = tts.toStream(cleanText, prosodyOptions);
+      this.registerStream(readable);
 
-      readable.on('data', (data: Uint8Array) => {
-        if (this.currentPlaybackId !== activePlaybackAttemptId) {
-          return;
-        }
-        this.completeMp3BufferArray.push(data);
-        if (useMSE) {
-          this.mseAudioQueue.push(data);
-          this.appendNextChunkToSourceBuffer();
+      readable.on('error', (error: unknown) => {
+        console.error('TTS stream error:', error);
+        if (this.currentPlaybackId === activePlaybackAttemptId) {
+          if (this.settings.showNotices) new Notice('语音生成失败：无法连接 Edge TTS 服务或代理异常。');
+          this.stopPlaybackInternal();
         }
       });
 
@@ -706,10 +826,21 @@ export class AudioPlaybackManager {
         }
       });
 
+      readable.on('data', (data: Uint8Array) => {
+        if (this.currentPlaybackId !== activePlaybackAttemptId) {
+          return;
+        }
+        this.completeMp3BufferArray.push(data);
+        if (useMSE) {
+          this.mseAudioQueue.push(data);
+          this.appendNextChunkToSourceBuffer();
+        }
+      });
+
     } catch (error) {
       console.error('Error processing TTS stream:', error);
       if (this.currentPlaybackId === activePlaybackAttemptId) {
-        if (this.settings.showNotices) new Notice('Failed to read note aloud.');
+        if (this.settings.showNotices) new Notice('朗读失败：语音生成流程初始化失败。');
         this.stopPlaybackInternal();
       }
     }
@@ -747,7 +878,7 @@ export class AudioPlaybackManager {
 
     // Handle empty stream
     if (this.completeMp3BufferArray.length === 0) {
-      if (this.settings.showNotices) new Notice('TTS stream was empty.');
+      if (this.settings.showNotices) new Notice('语音服务返回为空，请检查网络或代理设置。');
       if (!this.settings.disablePlaybackControlPopover) {
         this.updateFloatingPlayerCallback({ currentTime: 0, duration: 0, isPlaying: false, isLoading: false });
         this.hideFloatingPlayerCallback();
@@ -767,7 +898,7 @@ export class AudioPlaybackManager {
     }
 
     if (!tempFilePath && this.settings.showNotices && !Platform.isMobile) {
-      new Notice('Failed to save temporary audio for playback.');
+      new Notice('临时音频保存失败。');
     }
 
     if (!this.settings.disablePlaybackControlPopover) {
@@ -785,7 +916,7 @@ export class AudioPlaybackManager {
  */
   private async finishFallbackPlayback(activePlaybackAttemptId: number): Promise<void> {
     if (this.completeMp3BufferArray.length === 0) {
-      if (this.settings.showNotices) new Notice('TTS stream was empty.');
+      if (this.settings.showNotices) new Notice('语音服务返回为空，请检查网络或代理设置。');
       if (!this.settings.disablePlaybackControlPopover) {
         this.updateFloatingPlayerCallback({ currentTime: 0, duration: 0, isPlaying: false, isLoading: false });
         this.hideFloatingPlayerCallback();
@@ -796,7 +927,7 @@ export class AudioPlaybackManager {
 
     try {
       // Show progress feedback
-      if (this.settings.showNotices) new Notice('Processing audio for playback...');
+      if (this.settings.showNotices) new Notice('正在处理音频…');
 
       // Create buffer for file operations
       let completeBuffer: Buffer | Uint8Array;
@@ -823,9 +954,6 @@ export class AudioPlaybackManager {
 
       if (tempFilePath) {
         // Use temp file approach (more reliable on mobile)
-        this.audioElement.src = this.fileManager.getTempAudioFileResourcePath() || '';
-        this.audioElement.load();
-
         const onLoadedMetadata = () => {
           if (this.currentPlaybackId !== activePlaybackAttemptId) return;
 
@@ -838,7 +966,8 @@ export class AudioPlaybackManager {
             });
           }
 
-          // Start playback
+          // Start playback（load() 会重置 playbackRate，先恢复语速）
+          this.setPlaybackSpeed(this.settings.playbackSpeed);
           const playPromise = this.audioElement.play();
           if (playPromise !== undefined) {
             playPromise.then(() => {
@@ -852,23 +981,27 @@ export class AudioPlaybackManager {
               }
             }).catch(error => {
               console.error("Error starting temp file playback:", error);
-              if (this.settings.showNotices) new Notice('Error starting audio playback.');
+              if (this.settings.showNotices) new Notice('启动音频播放失败。');
               this.stopPlaybackInternal();
             });
           }
 
-          this.audioElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+          this.audioElement.removeEventListener('error', onError);
         };
 
         const onError = () => {
-          if (this.settings.showNotices) new Notice('Failed to load temp audio file.');
-          this.fallbackToBlobPlayback(completeBuffer, activePlaybackAttemptId);
-          this.audioElement.removeEventListener('error', onError);
           this.audioElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+          // 停止播放会清空 src 并触发一次 error 事件；没有这个守卫，
+          // 上一轮播放的监听器会误报错误并把旧音频塞回播放器
+          if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+          if (this.settings.showNotices) new Notice('临时音频加载失败，尝试备用方式播放…');
+          this.fallbackToBlobPlayback(completeBuffer, activePlaybackAttemptId);
         };
 
-        this.audioElement.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        this.audioElement.addEventListener('error', onError, { once: true });
+        this.addTransientAudioListener('loadedmetadata', onLoadedMetadata);
+        this.addTransientAudioListener('error', onError);
+        this.audioElement.src = this.fileManager.getTempAudioFileResourcePath() || '';
+        this.audioElement.load();
 
       } else {
         // Fallback to blob approach if temp file fails
@@ -877,7 +1010,7 @@ export class AudioPlaybackManager {
 
     } catch (error) {
       console.error('Error in finishFallbackPlayback:', error);
-      if (this.settings.showNotices) new Notice('Failed to process audio for mobile playback.');
+      if (this.settings.showNotices) new Notice('音频处理失败。');
       if (!this.settings.disablePlaybackControlPopover) {
         this.updateFloatingPlayerCallback({ currentTime: 0, duration: 0, isPlaying: false, isLoading: false });
         this.hideFloatingPlayerCallback();
@@ -898,19 +1031,16 @@ export class AudioPlaybackManager {
       const audioBlob = new Blob([arrayBuffer], { type: 'audio/mpeg' });
       const audioUrl = URL.createObjectURL(audioBlob);
 
-      this.audioElement.src = audioUrl;
-      this.audioElement.load();
-
       const onError = () => {
-        if (this.settings.showNotices) new Notice('Audio playback failed on mobile device.');
+        this.audioElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+        URL.revokeObjectURL(audioUrl);
+        if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+        if (this.settings.showNotices) new Notice('音频播放失败。');
         if (!this.settings.disablePlaybackControlPopover) {
           this.updateFloatingPlayerCallback({ currentTime: 0, duration: 0, isPlaying: false, isLoading: false });
           this.hideFloatingPlayerCallback();
         }
         this.updateStatusBarCallback(false);
-        URL.revokeObjectURL(audioUrl);
-        this.audioElement.removeEventListener('error', onError);
-        this.audioElement.removeEventListener('loadedmetadata', onLoadedMetadata);
       };
 
       const onLoadedMetadata = () => {
@@ -942,7 +1072,7 @@ export class AudioPlaybackManager {
             }
           }).catch(error => {
             console.error("Error starting blob playback:", error);
-            if (this.settings.showNotices) new Notice('Final audio playback attempt failed.');
+            if (this.settings.showNotices) new Notice('音频播放最终失败。');
             this.stopPlaybackInternal();
           });
         }
@@ -952,16 +1082,17 @@ export class AudioPlaybackManager {
           URL.revokeObjectURL(audioUrl);
         }, { once: true });
 
-        this.audioElement.removeEventListener('loadedmetadata', onLoadedMetadata);
         this.audioElement.removeEventListener('error', onError);
       };
 
-      this.audioElement.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      this.audioElement.addEventListener('error', onError, { once: true });
+      this.addTransientAudioListener('loadedmetadata', onLoadedMetadata);
+      this.addTransientAudioListener('error', onError);
+      this.audioElement.src = audioUrl;
+      this.audioElement.load();
 
     } catch (error) {
       console.error('Error in fallbackToBlobPlayback:', error);
-      if (this.settings.showNotices) new Notice('Critical audio playback error.');
+      if (this.settings.showNotices) new Notice('音频播放出现严重错误。');
       if (!this.settings.disablePlaybackControlPopover) {
         this.updateFloatingPlayerCallback({ currentTime: 0, duration: 0, isPlaying: false, isLoading: false });
         this.hideFloatingPlayerCallback();
@@ -971,11 +1102,26 @@ export class AudioPlaybackManager {
   }
 
   /**
-   * Pause current playback 
+   * Pause current playback
    */
   pausePlayback(): void {
+    this.userPaused = true;
     if (this.audioElement && !this.audioElement.paused) {
       this.audioElement.pause();
+      return;
+    }
+    // 分段间隙/加载中按下暂停：音频元素本来就停着，onpause 不会触发，手动同步状态
+    if (this.sessionActive) {
+      this.isPaused = true;
+      this.updateStatusBarCallback(true);
+      if (!this.settings.disablePlaybackControlPopover) {
+        this.updateFloatingPlayerCallback({
+          currentTime: this.audioElement?.currentTime || 0,
+          duration: this.audioElement?.duration || 0,
+          isPlaying: false,
+          isLoading: false,
+        });
+      }
     }
   }
 
@@ -983,9 +1129,30 @@ export class AudioPlaybackManager {
    * Resume paused playback
    */
   resumePlayback(): void {
-    if (this.audioElement && this.audioElement.paused) {
+    this.userPaused = false;
+    if (this.chunkWaitingForResume) {
+      // 分段间隙暂停后，下一段已就位，直接续播
+      this.chunkWaitingForResume = false;
+      this.isPaused = false;
+      this.audioElement.play().catch(e => console.error("Error resuming playback:", e));
+      return;
+    }
+    if (this.isProgressiveChunkPlayback && this.audioElement.ended) {
+      // 分段间隙：下一段还在生成，就绪后会自动续播；
+      // 不能在 ended 的旧段上调 play()，否则会从头重播旧段
+      this.isPaused = false;
+      return;
+    }
+    if (this.audioElement && this.audioElement.paused && this.audioElement.src) {
       this.audioElement.play().catch(e => console.error("Error resuming playback:", e));
     }
+  }
+
+  setPlaybackSpeed(speed: number): void {
+    const nextSpeed = Math.min(2, Math.max(0.5, Math.round(speed * 10) / 10));
+    // defaultPlaybackRate 保证分段播放切换音频源（load()）后语速不被重置回 1.0
+    this.audioElement.defaultPlaybackRate = nextSpeed;
+    this.audioElement.playbackRate = nextSpeed;
   }
 
   /**
@@ -998,9 +1165,44 @@ export class AudioPlaybackManager {
 
   private stopPlaybackInternal(): void {
     this.currentPlaybackId++; // Invalidate ongoing TTS fetches or MSE operations
+    // 取消仍在下载的 TTS 流，避免僵尸连接
+    this.cancelActiveStreams();
+    // 摘掉上一轮挂在共享 audio 元素上的一次性监听器，
+    // 否则下面清空 src 触发的 error 事件会误触发它们
+    this.clearTransientAudioListeners();
+    this.sessionActive = false;
+    this.nowPlayingTitle = null;
+    this.userPaused = false;
+    this.chunkWaitingForResume = false;
+    this.wasPlayingBeforeBlur = false;
+    // 停止时退出队列播放模式，并取消待执行的队列接续
+    if (this.queueAdvanceTimeout !== null) {
+      window.clearTimeout(this.queueAdvanceTimeout);
+      this.queueAdvanceTimeout = null;
+    }
+    if (this.isPlayingFromQueue) {
+      this.isPlayingFromQueue = false;
+      this.notifyQueueUIUpdate();
+    }
+    // 朗读跟随高亮：会话结束，通知清除
+    this.spokenText = null;
+    this.spokenChunkTexts = null;
+    this.spokenChunkOffsets = [];
+    this.spokenSourceView = null;
+    this.playbackTextReadyCallback?.('', null);
     this.isStreamingWithMSE = false;
     this.isSwitchingToFullFile = false;
+    this.hasStartedCurrentPlayback = false;
     this.streamedPlaybackTimeBeforeSwitch = 0;
+    this.isProgressiveChunkPlayback = false;
+    this.progressiveChunkBuffers = [];
+    this.progressiveGenerationDone = false;
+    this.progressivePlaybackIndex = 0;
+    this.progressiveTotalChunks = 0;
+    if (this.progressiveObjectUrl) {
+      URL.revokeObjectURL(this.progressiveObjectUrl);
+      this.progressiveObjectUrl = null;
+    }
     this.mseAudioQueue = [];
     this.isAppendingBuffer = false;
     this.cancelSleepTimer(); // Cancel sleep timer when stopping
@@ -1046,6 +1248,7 @@ export class AudioPlaybackManager {
       this.updateStatusBarCallback(false);
     }
     this.completeMp3BufferArray = []; // Clear the MP3 buffer
+    this.cleanupTemporaryAudioFile();
 
     // Clear Media Session
     this.clearMediaSession();
@@ -1056,6 +1259,10 @@ export class AudioPlaybackManager {
    */
   resetPlaybackStateAndHidePlayer(): void {
     this.isPaused = false;
+    this.userPaused = false;
+    this.sessionActive = false;
+    this.nowPlayingTitle = null;
+    this.hasStartedCurrentPlayback = false;
     if (!this.settings.disablePlaybackControlPopover) {
       this.hideFloatingPlayerCallback();
     }
@@ -1070,14 +1277,15 @@ export class AudioPlaybackManager {
     if (this.audioElement && this.audioElement.src && this.audioElement.duration > 0) {
       this.audioElement.currentTime = 0;
       this.isPaused = false; // Ensure onplay event sets correct UI state
+      this.userPaused = false;
       this.audioElement.play().catch(e => {
         console.error("Error during replay:", e);
-        if (this.settings.showNotices) new Notice('Error replaying audio.');
+        if (this.settings.showNotices) new Notice('重播失败。');
         this.stopPlaybackInternal(); // If replay fails, fully stop
       });
       // The onplay event handler will call updateFloatingPlayerCallback and updateStatusBarCallback
     } else {
-      if (this.settings.showNotices) new Notice('No audio to replay or audio not fully loaded.');
+      if (this.settings.showNotices) new Notice('没有可重播的音频。');
       // If called inappropriately, ensure UI is in a clean stopped state
       this.stopPlaybackInternal();
     }
@@ -1095,6 +1303,32 @@ export class AudioPlaybackManager {
    */
   isPlaying(): boolean {
     return this.audioElement !== null && !this.audioElement.paused;
+  }
+
+  /**
+   * 是否存在进行中的播放会话（含生成中、分段间隙、暂停中）
+   */
+  isPlaybackActive(): boolean {
+    return this.sessionActive;
+  }
+
+  /**
+   * 当前正在朗读的内容标题（无会话时返回 null）
+   */
+  getNowPlayingTitle(): string | null {
+    return this.sessionActive ? this.nowPlayingTitle : null;
+  }
+
+  /**
+   * 分段播放进度（长文本分段生成播放时面板显示"第 x/y 段"）
+   */
+  getProgressiveStatus(): { active: boolean; current: number; total: number } {
+    const active = this.isProgressiveChunkPlayback && this.progressiveTotalChunks > 1;
+    return {
+      active,
+      current: active ? Math.max(1, Math.min(this.progressivePlaybackIndex, this.progressiveTotalChunks)) : 0,
+      total: this.progressiveTotalChunks,
+    };
   }
 
   /**
@@ -1121,10 +1355,12 @@ export class AudioPlaybackManager {
    * Update settings reference
    */
   updateSettings(settings: EdgeTTSPluginSettings): void {
+    const experimentalToggled = this.settings.enableExperimentalFeatures !== settings.enableExperimentalFeatures;
     this.settings = settings;
+    this.setPlaybackSpeed(settings.playbackSpeed);
 
-    // Re-initialize Media Session if experimental features were toggled
-    this.initializeMediaSession();
+    // 仅在实验特性开关变化时重建 Media Session，避免每次调语速都重复注册
+    if (experimentalToggled) this.initializeMediaSession();
   }
 
   /**
@@ -1159,6 +1395,74 @@ export class AudioPlaybackManager {
   }
 
   /**
+   * 朗读跟随高亮的回调注册：文本就绪（会话开始/结束）与进度估算
+   */
+  public setReadingCallbacks(
+    onTextReady: (text: string, view: MarkdownView | null) => void,
+    onProgress: (offset: number) => void
+  ): void {
+    this.playbackTextReadyCallback = onTextReady;
+    this.spokenProgressCallback = onProgress;
+  }
+
+  /**
+   * 按当前播放时间估算朗读到净文本的哪个字符（比例估算，句级精度）
+   */
+  private getEstimatedSpokenOffset(): number | null {
+    if (!this.spokenText) return null;
+    const duration = this.audioElement.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return null;
+
+    const ratio = Math.min(1, this.audioElement.currentTime / duration);
+    if (this.isProgressiveChunkPlayback && this.spokenChunkTexts) {
+      const chunkIndex = Math.max(0, Math.min(this.progressivePlaybackIndex - 1, this.spokenChunkTexts.length - 1));
+      const base = this.spokenChunkOffsets[chunkIndex] ?? 0;
+      const len = this.spokenChunkTexts[chunkIndex]?.length ?? 0;
+      return Math.floor(base + ratio * len);
+    }
+    return Math.floor(ratio * this.spokenText.length);
+  }
+
+  private notifySpokenProgress(): void {
+    if (!this.spokenProgressCallback || this.audioElement.paused) return;
+    const offset = this.getEstimatedSpokenOffset();
+    if (offset !== null) this.spokenProgressCallback(offset);
+  }
+
+  /**
+   * 用当前设置（音色等）从"正在读的那句话"开头重新开始播放。
+   * 用于播放中切换音色：老音频作废、重新生成，听感上是无缝换声。
+   * @returns 是否执行了重开（无播放会话时返回 false）
+   */
+  async restartWithCurrentSettings(): Promise<boolean> {
+    if (!this.sessionActive || !this.spokenText) return false;
+
+    const text = this.spokenText;
+    const title = this.nowPlayingTitle ?? undefined;
+    const sourceView = this.spokenSourceView;
+    const fromQueue = this.isPlayingFromQueue;
+    const offset = this.getEstimatedSpokenOffset() ?? 0;
+
+    // 回退到当前句子的开头重开，避免从半句中间硬切
+    let sentenceStart = 0;
+    let acc = 0;
+    for (const piece of splitIntoSentencePieces(text)) {
+      if (offset < acc + piece.length) {
+        sentenceStart = acc;
+        break;
+      }
+      acc += piece.length;
+      sentenceStart = acc;
+    }
+
+    const remaining = text.slice(sentenceStart);
+    if (!remaining.trim()) return false;
+
+    await this.startPlayback(remaining, title, { fromQueue, sourceView });
+    return true;
+  }
+
+  /**
    * Setter for floating player callbacks, to avoid circular dependency issues during instantiation.
    */
   public setFloatingPlayerCallbacks(
@@ -1166,21 +1470,9 @@ export class AudioPlaybackManager {
     hideFloatingPlayerCallback: () => void,
     updateFloatingPlayerCallback: (data: { currentTime: number, duration: number, isPlaying: boolean, isLoading: boolean }) => void
   ): void {
-    this.showFloatingPlayerCallback = (data) => {
-      if (!this.settings.disablePlaybackControlPopover) {
-        showFloatingPlayerCallback(data);
-      }
-    };
-    this.hideFloatingPlayerCallback = () => {
-      if (!this.settings.disablePlaybackControlPopover) {
-        hideFloatingPlayerCallback();
-      }
-    };
-    this.updateFloatingPlayerCallback = (data) => {
-      if (!this.settings.disablePlaybackControlPopover) {
-        updateFloatingPlayerCallback(data);
-      }
-    };
+    this.showFloatingPlayerCallback = showFloatingPlayerCallback;
+    this.hideFloatingPlayerCallback = hideFloatingPlayerCallback;
+    this.updateFloatingPlayerCallback = updateFloatingPlayerCallback;
   }
 
   /**
@@ -1221,7 +1513,7 @@ export class AudioPlaybackManager {
   addToQueue(text: string, title?: string): void {
     this.playbackQueue.push({ text, title });
     if (this.settings.showNotices) {
-      new Notice(`Added "${title || 'text'}" to playback queue (${this.playbackQueue.length} items)`);
+      new Notice(`已加入朗读队列：「${title || '未命名'}」（共 ${this.playbackQueue.length} 项）`);
     }
     this.notifyQueueChange();
   }
@@ -1231,7 +1523,7 @@ export class AudioPlaybackManager {
    */
   async playQueue(): Promise<void> {
     if (this.playbackQueue.length === 0) {
-      if (this.settings.showNotices) new Notice('Playback queue is empty.');
+      if (this.settings.showNotices) new Notice('朗读队列为空。');
       return;
     }
 
@@ -1239,6 +1531,18 @@ export class AudioPlaybackManager {
     this.isPlayingFromQueue = true;
     this.notifyQueueUIUpdate(); // Update queue UI when starting queue playback
     await this.playCurrentQueueItem();
+  }
+
+  /**
+   * 安排 1 秒后接续队列下一项；可被"停止"取消，
+   * 否则在段间间隙点停止拦不住下一项自动开播
+   */
+  private scheduleQueueAdvance(): void {
+    if (this.queueAdvanceTimeout !== null) window.clearTimeout(this.queueAdvanceTimeout);
+    this.queueAdvanceTimeout = window.setTimeout(() => {
+      this.queueAdvanceTimeout = null;
+      if (this.isPlayingFromQueue) this.playNextInQueue();
+    }, 1000);
   }
 
   /**
@@ -1250,7 +1554,7 @@ export class AudioPlaybackManager {
         // Loop back to the beginning
         this.currentQueueIndex = 0;
         this.notifyQueueUIUpdate(); // Update queue UI to show looping
-        if (this.settings.showNotices) new Notice('Queue looping - restarting from beginning.');
+        if (this.settings.showNotices) new Notice('队列循环：从头开始播放。');
         await this.playCurrentQueueItem();
         return;
       } else {
@@ -1258,7 +1562,7 @@ export class AudioPlaybackManager {
         this.isPlayingFromQueue = false;
         this.currentQueueIndex = -1;
         this.notifyQueueUIUpdate(); // Update queue UI when queue finishes
-        if (this.settings.showNotices) new Notice('Finished playing queue.');
+        if (this.settings.showNotices) new Notice('队列播放完毕。');
         return;
       }
     }
@@ -1275,9 +1579,9 @@ export class AudioPlaybackManager {
     const item = this.playbackQueue[this.currentQueueIndex];
     if (item) {
       if (this.settings.showNotices) {
-        new Notice(`Playing ${this.currentQueueIndex + 1}/${this.playbackQueue.length}: ${item.title || 'Untitled'}`);
+        new Notice(`正在播放第 ${this.currentQueueIndex + 1}/${this.playbackQueue.length} 项：${item.title || '未命名'}`);
       }
-      await this.startPlayback(item.text);
+      await this.startPlayback(item.text, item.title, { fromQueue: true });
     }
   }
 
@@ -1288,7 +1592,7 @@ export class AudioPlaybackManager {
     this.playbackQueue = [];
     this.currentQueueIndex = -1;
     this.isPlayingFromQueue = false;
-    if (this.settings.showNotices) new Notice('Playback queue cleared.');
+    if (this.settings.showNotices) new Notice('已清空朗读队列。');
     this.notifyQueueChange();
     this.notifyQueueUIUpdate(); // Update queue UI when clearing
   }
@@ -1309,7 +1613,7 @@ export class AudioPlaybackManager {
    */
   async playQueueItem(index: number): Promise<void> {
     if (index < 0 || index >= this.playbackQueue.length) {
-      if (this.settings.showNotices) new Notice('Invalid queue item index.');
+      if (this.settings.showNotices) new Notice('队列序号无效。');
       return;
     }
 
@@ -1324,7 +1628,7 @@ export class AudioPlaybackManager {
    */
   removeQueueItem(index: number): void {
     if (index < 0 || index >= this.playbackQueue.length) {
-      if (this.settings.showNotices) new Notice('Invalid queue item index.');
+      if (this.settings.showNotices) new Notice('队列序号无效。');
       return;
     }
 
@@ -1347,7 +1651,7 @@ export class AudioPlaybackManager {
     }
 
     if (this.settings.showNotices) {
-      new Notice(`Removed "${removedItem.title || 'Untitled'}" from queue.`);
+      new Notice(`已从队列移除：「${removedItem.title || '未命名'}」`);
     }
     this.notifyQueueChange();
     this.notifyQueueUIUpdate(); // Update queue UI when removing items
@@ -1381,7 +1685,7 @@ export class AudioPlaybackManager {
     }
 
     if (this.settings.showNotices) {
-      new Notice(`Moved "${item.title || 'Untitled'}" in queue.`);
+      new Notice(`已调整队列顺序：「${item.title || '未命名'}」`);
     }
     this.notifyQueueChange();
     this.notifyQueueUIUpdate(); // Update queue UI when moving items
@@ -1395,14 +1699,14 @@ export class AudioPlaybackManager {
 
     this.sleepTimerMinutes = minutes;
     this.sleepTimerTimeout = window.setTimeout(() => {
-      if (this.settings.showNotices) new Notice('Sleep timer expired. Stopping playback.');
+      if (this.settings.showNotices) new Notice('睡眠定时到，已停止播放。');
       this.stopPlayback();
       this.sleepTimerTimeout = null;
       this.sleepTimerMinutes = 0;
     }, minutes * 60 * 1000);
 
     if (this.settings.showNotices) {
-      new Notice(`Sleep timer set for ${minutes} minute${minutes !== 1 ? 's' : ''}`);
+      new Notice(`已设置 ${minutes} 分钟睡眠定时。`);
     }
   }
 
@@ -1414,7 +1718,7 @@ export class AudioPlaybackManager {
       clearTimeout(this.sleepTimerTimeout);
       this.sleepTimerTimeout = null;
       if (this.sleepTimerMinutes > 0 && this.settings.showNotices) {
-        new Notice('Sleep timer cancelled');
+        new Notice('已取消睡眠定时。');
       }
       this.sleepTimerMinutes = 0;
     }
@@ -1453,14 +1757,30 @@ export class AudioPlaybackManager {
       const textChunks = this.splitTextIntoChunks(cleanText);
 
       if (textChunks.length === 0) {
-        if (shouldShowNotices(this.settings)) new Notice('Failed to split text into chunks.');
+        if (shouldShowNotices(this.settings)) new Notice('文本分段失败。');
         if (!this.settings.disablePlaybackControlPopover) this.hideFloatingPlayerCallback();
         this.isStreamingWithMSE = false;
         return;
       }
 
       if (shouldShowNotices(this.settings)) {
-        new Notice(`Playing ${textChunks.length} chunks of text...`);
+        new Notice(`文本较长，将分 ${textChunks.length} 段生成播放…`);
+      }
+
+      // 朗读跟随高亮：记录各段在净文本中的偏移，供进度估算
+      this.spokenChunkTexts = textChunks;
+      this.spokenChunkOffsets = [];
+      let chunkSearchPos = 0;
+      for (const chunk of textChunks) {
+        const idx = cleanText.indexOf(chunk, chunkSearchPos);
+        const start = idx >= 0 ? idx : chunkSearchPos;
+        this.spokenChunkOffsets.push(start);
+        chunkSearchPos = start + chunk.length;
+      }
+
+      if (!useMSE) {
+        await this.processChunkedFallbackProgressive(textChunks, activePlaybackAttemptId);
+        return;
       }
 
       // Process each chunk sequentially
@@ -1488,7 +1808,7 @@ export class AudioPlaybackManager {
     } catch (error) {
       console.error('Error in chunked playback:', error);
       if (shouldShowNotices(this.settings)) {
-        new Notice('Error processing chunked audio playback.');
+        new Notice('分段播放出错。');
       }
       if (!this.settings.disablePlaybackControlPopover) {
         this.hideFloatingPlayerCallback();
@@ -1499,78 +1819,272 @@ export class AudioPlaybackManager {
 
   /**
    * Split text into chunks of max 4096 bytes each
+   * 切分逻辑统一在 utils.splitTextForTTS：CJK 感知、字节硬上限。
+   * 首块限制在 ~800 字节，让第一段语音尽快生成开播（首响优化）。
    */
   private splitTextIntoChunks(text: string): string[] {
-    const maxBytes = 4096 - 100; // Safety buffer
-    const chunks: string[] = [];
-    let currentChunk = '';
+    return splitTextForTTS(text, 4096 - 100, 800);
+  }
 
-    // Helper function to get byte size
-    const getByteSize = (str: string): number => new Blob([str]).size;
+  private async processChunkedFallbackProgressive(textChunks: string[], activePlaybackAttemptId: number): Promise<void> {
+    this.isProgressiveChunkPlayback = true;
+    this.progressiveChunkBuffers = new Array(textChunks.length);
+    this.progressiveGenerationDone = false;
+    this.progressivePlaybackIndex = 0;
+    this.progressiveTotalChunks = textChunks.length;
+    this.completeMp3BufferArray = [];
+    this.updateStatusBarCallback(true);
 
-    // Split by paragraphs first
-    const paragraphs = text.split(/\n\s*\n/);
+    // 后台生成即可，绝不能等全部段生成完才返回：
+    // startPlayback 的 Promise 若挂上几分钟，面板的防抖标志会一直卡住，
+    // 播放期间再点任何朗读按钮都会被静默吞掉（"从选中处朗读没反应"的根因）
+    this.generateProgressiveChunks(textChunks, activePlaybackAttemptId)
+      .catch(error => console.error('Progressive chunk generation error:', error));
 
-    for (const paragraph of paragraphs) {
-      if (getByteSize(paragraph) > maxBytes) {
-        // If current chunk has content, save it
-        if (currentChunk.trim()) {
-          chunks.push(currentChunk.trim());
-          currentChunk = '';
+    await this.waitForProgressiveChunk(0, activePlaybackAttemptId);
+    if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+
+    await this.playNextProgressiveChunk(activePlaybackAttemptId);
+  }
+
+  private async generateProgressiveChunks(textChunks: string[], activePlaybackAttemptId: number): Promise<void> {
+    for (let i = 0; i < textChunks.length; i++) {
+      if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+
+      try {
+        const chunkBuffer = await this.generateProgressiveChunkBuffer(textChunks[i], activePlaybackAttemptId);
+        if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+        this.progressiveChunkBuffers[i] = chunkBuffer;
+      } catch (error) {
+        console.error(`Error generating playback chunk ${i + 1}:`, error);
+        this.progressiveChunkBuffers[i] = null;
+        if (shouldShowNotices(this.settings)) {
+          new Notice(`第 ${i + 1} 段语音生成失败，已跳过。`);
         }
+      }
 
-        // Split large paragraph by sentences
-        const sentences = paragraph.split(/(?<=[.!?])\s+/);
-        for (const sentence of sentences) {
-          if (getByteSize(sentence) > maxBytes) {
-            // Split very long sentences by words
-            const words = sentence.split(/\s+/);
-            let wordChunk = '';
-
-            for (const word of words) {
-              const potentialChunk = wordChunk + (wordChunk ? ' ' : '') + word;
-              if (getByteSize(potentialChunk) > maxBytes) {
-                if (wordChunk.trim()) {
-                  chunks.push(wordChunk.trim());
-                }
-                wordChunk = word;
-              } else {
-                wordChunk = potentialChunk;
-              }
-            }
-
-            if (wordChunk.trim()) {
-              currentChunk = wordChunk.trim();
-            }
-          } else {
-            const potentialChunk = currentChunk + (currentChunk ? ' ' : '') + sentence;
-            if (getByteSize(potentialChunk) > maxBytes) {
-              if (currentChunk.trim()) {
-                chunks.push(currentChunk.trim());
-              }
-              currentChunk = sentence;
-            } else {
-              currentChunk = potentialChunk;
-            }
-          }
-        }
-      } else {
-        const potentialChunk = currentChunk + (currentChunk ? '\n\n' : '') + paragraph;
-        if (getByteSize(potentialChunk) > maxBytes && currentChunk.trim()) {
-          chunks.push(currentChunk.trim());
-          currentChunk = paragraph;
-        } else {
-          currentChunk = potentialChunk;
-        }
+      if (i < textChunks.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, 200));
       }
     }
 
-    // Add final chunk
-    if (currentChunk.trim()) {
-      chunks.push(currentChunk.trim());
+    this.progressiveGenerationDone = true;
+  }
+
+  private async generateProgressiveChunkBuffer(chunk: string, activePlaybackAttemptId: number): Promise<Uint8Array> {
+    const tts = new EdgeTTSClient(this.settings.proxyUrl);
+    const voiceToUse = this.settings.customVoice.trim() || this.settings.selectedVoice;
+    await tts.setMetadata(voiceToUse, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+
+    const prosodyOptions = new ProsodyOptions();
+    // 语速统一由 audioElement.playbackRate 控制，避免与 TTS 变速叠乘
+
+
+    const readable = tts.toStream(chunk, prosodyOptions);
+    this.registerStream(readable);
+    const chunkBuffers: Uint8Array[] = [];
+
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const timeout = window.setTimeout(() => {
+        reject(new Error('Timeout generating playback chunk'));
+      }, 120000);
+
+      readable.on('data', (data: Uint8Array) => {
+        if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+        chunkBuffers.push(data);
+        // 完整缓冲只服务于"重播"功能，未开启时不必双倍占用内存
+        if (this.settings.enableReplayOption) this.completeMp3BufferArray.push(data);
+      });
+
+      readable.on('end', () => {
+        window.clearTimeout(timeout);
+        resolve(this.concatUint8Arrays(chunkBuffers));
+      });
+
+      try {
+        (readable as any).on('error', (error: any) => {
+          window.clearTimeout(timeout);
+          reject(error);
+        });
+      } catch (error) {
+      }
+    });
+  }
+
+  private concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+    const totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const output = new Uint8Array(totalLength);
+    let offset = 0;
+
+    for (const chunk of chunks) {
+      output.set(chunk, offset);
+      offset += chunk.length;
     }
 
-    return chunks;
+    return output;
+  }
+
+  private async waitForProgressiveChunk(index: number, activePlaybackAttemptId: number): Promise<void> {
+    while (
+      this.currentPlaybackId === activePlaybackAttemptId &&
+      this.progressiveChunkBuffers[index] === undefined &&
+      !this.progressiveGenerationDone
+    ) {
+      // 用户暂停期间不要用"加载中"覆盖已暂停的 UI 状态
+      if (!this.settings.disablePlaybackControlPopover && !this.userPaused) {
+        this.updateFloatingPlayerCallback({
+          currentTime: this.audioElement.currentTime || 0,
+          duration: this.audioElement.duration || 0,
+          isPlaying: false,
+          isLoading: true,
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  private async playNextProgressiveChunk(activePlaybackAttemptId: number): Promise<void> {
+    if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+
+    if (this.progressiveObjectUrl) {
+      URL.revokeObjectURL(this.progressiveObjectUrl);
+      this.progressiveObjectUrl = null;
+    }
+
+    while (this.progressivePlaybackIndex < this.progressiveTotalChunks) {
+      await this.waitForProgressiveChunk(this.progressivePlaybackIndex, activePlaybackAttemptId);
+      if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+
+      const buffer = this.progressiveChunkBuffers[this.progressivePlaybackIndex];
+      this.progressivePlaybackIndex++;
+      // 已消费的分段缓冲立即释放，长文播放内存随播随降
+      // （置 null 而非 undefined：undefined 表示"还在生成中"）
+      this.progressiveChunkBuffers[this.progressivePlaybackIndex - 1] = null;
+
+      if (!buffer) continue;
+
+      this.playProgressiveChunkBuffer(buffer, activePlaybackAttemptId);
+      return;
+    }
+
+    if (!this.progressiveGenerationDone) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      await this.playNextProgressiveChunk(activePlaybackAttemptId);
+      return;
+    }
+
+    await this.finishProgressiveChunkPlayback(activePlaybackAttemptId);
+  }
+
+  private playProgressiveChunkBuffer(buffer: Uint8Array, activePlaybackAttemptId: number): void {
+    const audioBlob = new Blob([toArrayBuffer(buffer)], { type: 'audio/mpeg' });
+    const audioUrl = URL.createObjectURL(audioBlob);
+    this.progressiveObjectUrl = audioUrl;
+
+    const onLoadedMetadata = () => {
+      this.audioElement.removeEventListener('error', onError);
+      if (this.currentPlaybackId !== activePlaybackAttemptId) {
+        URL.revokeObjectURL(audioUrl);
+        return;
+      }
+
+      // 每段音频重新 load() 后恢复语速，保证各段语速一致
+      this.setPlaybackSpeed(this.settings.playbackSpeed);
+
+      if (this.userPaused) {
+        // 用户在分段间隙按了暂停：本段就位但不自动播，等"继续"
+        this.chunkWaitingForResume = true;
+        this.isPaused = true;
+        if (!this.settings.disablePlaybackControlPopover) {
+          this.updateFloatingPlayerCallback({
+            currentTime: 0,
+            duration: this.audioElement.duration,
+            isPlaying: false,
+            isLoading: false,
+          });
+        }
+        return;
+      }
+
+      if (!this.settings.disablePlaybackControlPopover) {
+        this.updateFloatingPlayerCallback({
+          currentTime: 0,
+          duration: this.audioElement.duration,
+          isPlaying: false,
+          isLoading: false,
+        });
+      }
+
+      const playPromise = this.audioElement.play();
+      if (playPromise !== undefined) {
+        playPromise.catch(error => {
+          console.error('Error starting progressive chunk playback:', error);
+          if (this.settings.showNotices) new Notice('启动音频播放失败。');
+          this.stopPlaybackInternal();
+        });
+      }
+    };
+
+    const onError = () => {
+      this.audioElement.removeEventListener('loadedmetadata', onLoadedMetadata);
+      URL.revokeObjectURL(audioUrl);
+      if (this.progressiveObjectUrl === audioUrl) {
+        this.progressiveObjectUrl = null;
+      }
+      if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+      void this.playNextProgressiveChunk(activePlaybackAttemptId);
+    };
+
+    this.addTransientAudioListener('loadedmetadata', onLoadedMetadata);
+    this.addTransientAudioListener('error', onError);
+    this.audioElement.src = audioUrl;
+    this.audioElement.load();
+  }
+
+  private async finishProgressiveChunkPlayback(activePlaybackAttemptId: number): Promise<void> {
+    if (this.currentPlaybackId !== activePlaybackAttemptId) return;
+
+    this.isProgressiveChunkPlayback = false;
+    this.progressiveGenerationDone = false;
+    this.updateStatusBarCallback(false);
+
+    if (this.progressiveObjectUrl) {
+      URL.revokeObjectURL(this.progressiveObjectUrl);
+      this.progressiveObjectUrl = null;
+    }
+
+    if (shouldShowNotices(this.settings)) new Notice('朗读完成。');
+
+    if (this.isPlayingFromQueue) {
+      this.scheduleQueueAdvance();
+      return;
+    }
+
+    if (this.settings.enableReplayOption && this.completeMp3BufferArray.length > 0) {
+      try {
+        const completeBuffer = Buffer.concat(this.completeMp3BufferArray);
+        const tempFilePath = await this.fileManager.saveTempAudioFile(completeBuffer);
+        if (tempFilePath) {
+          this.audioElement.src = this.fileManager.getTempAudioFileResourcePath() || '';
+          this.audioElement.load();
+        }
+      } catch (error) {
+        console.warn('Failed to save progressive playback temp audio:', error);
+      }
+    }
+
+    if (this.settings.enableReplayOption && !this.settings.disablePlaybackControlPopover) {
+      this.isPaused = true;
+      this.updateFloatingPlayerCallback({
+        currentTime: this.audioElement.duration || 0,
+        duration: this.audioElement.duration || 0,
+        isPlaying: false,
+        isLoading: false,
+      });
+    } else {
+      this.cleanupTemporaryAudioFile();
+      this.resetPlaybackStateAndHidePlayer();
+    }
   }
 
   /**
@@ -1579,14 +2093,16 @@ export class AudioPlaybackManager {
   private async processChunkMSE(chunk: string, activePlaybackAttemptId: number, isFirstChunk: boolean): Promise<void> {
     return new Promise((resolve, reject) => {
       try {
-        const tts = new EdgeTTSClient();
+        const tts = new EdgeTTSClient(this.settings.proxyUrl);
         const voiceToUse = this.settings.customVoice.trim() || this.settings.selectedVoice;
 
         tts.setMetadata(voiceToUse, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3).then(() => {
           const prosodyOptions = new ProsodyOptions();
-          prosodyOptions.rate = this.settings.playbackSpeed;
+          // 语速统一由 audioElement.playbackRate 控制，避免与 TTS 变速叠乘
+
 
           const readable = tts.toStream(chunk, prosodyOptions);
+          this.registerStream(readable);
 
           readable.on('data', (data: Uint8Array) => {
             if (this.currentPlaybackId !== activePlaybackAttemptId) {
@@ -1628,14 +2144,16 @@ export class AudioPlaybackManager {
   private async processChunkFallback(chunk: string, activePlaybackAttemptId: number, isFirstChunk: boolean): Promise<void> {
     return new Promise((resolve, reject) => {
       try {
-        const tts = new EdgeTTSClient();
+        const tts = new EdgeTTSClient(this.settings.proxyUrl);
         const voiceToUse = this.settings.customVoice.trim() || this.settings.selectedVoice;
 
         tts.setMetadata(voiceToUse, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3).then(() => {
           const prosodyOptions = new ProsodyOptions();
-          prosodyOptions.rate = this.settings.playbackSpeed;
+          // 语速统一由 audioElement.playbackRate 控制，避免与 TTS 变速叠乘
+
 
           const readable = tts.toStream(chunk, prosodyOptions);
+          this.registerStream(readable);
 
           readable.on('data', (data: Uint8Array) => {
             if (this.currentPlaybackId !== activePlaybackAttemptId) {

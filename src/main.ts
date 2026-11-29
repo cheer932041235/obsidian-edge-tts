@@ -5,11 +5,11 @@ import { FileOperationsManager } from './modules/file-operations';
 import { UIManager } from './modules/ui-components';
 import { TTSEngine, TTSTaskStatus } from './modules/tts-engine';
 import { OUTPUT_FORMAT } from './modules/tts-client-wrapper';
-import { FloatingUIManager } from './modules/FloatingUIManager';
-import { QueueUIManager } from './modules/QueueUIManager';
 import { ChunkedProgressManager } from './modules/ChunkedProgressManager';
 import { ChunkedGenerator } from './modules/chunked-generator';
-import { checkAndTruncateContent, shouldShowNotices } from './utils';
+import { checkAndTruncateContent, shouldShowNotices, locateTextInContent } from './utils';
+import { ReadingHighlighter } from './modules/reading-highlighter';
+import { PlaybackPanelView, VIEW_TYPE_EDGE_TTS_PLAYBACK_PANEL } from './ui/PlaybackPanelView';
 
 export default class EdgeTTSPlugin extends Plugin {
 	settings: EdgeTTSPluginSettings;
@@ -17,9 +17,13 @@ export default class EdgeTTSPlugin extends Plugin {
 	fileManager: FileOperationsManager;
 	uiManager: UIManager;
 	ttsEngine: TTSEngine;
-	floatingUIManager: FloatingUIManager;
-	queueUIManager?: QueueUIManager;
 	chunkedProgressManager: ChunkedProgressManager;
+	playbackPanelView?: PlaybackPanelView;
+	readingHighlighter: ReadingHighlighter;
+
+	// 记录最近一次活动的 Markdown 视图：点击侧边面板后活动叶子会变成面板本身，
+	// 必须靠它才能找回用户刚才编辑的那篇笔记（及其光标位置）
+	private lastActiveMarkdownView: MarkdownView | null = null;
 
 	// Task tracking for MP3 generation
 	private mp3GenerationTasks: Map<string, { taskId: string, editor?: Editor, filePath?: string }> = new Map();
@@ -31,6 +35,29 @@ export default class EdgeTTSPlugin extends Plugin {
 
 		await this.loadSettings(); // 1. Load settings first
 
+		this.registerView(VIEW_TYPE_EDGE_TTS_PLAYBACK_PANEL, (leaf) => {
+			const view = new PlaybackPanelView(leaf, this);
+			this.playbackPanelView = view;
+			return view;
+		});
+
+		this.registerEvent(
+			this.app.workspace.on('active-leaf-change', () => {
+				const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (view?.file) {
+					this.lastActiveMarkdownView = view;
+				}
+				this.playbackPanelView?.refreshNoteTitle();
+			})
+		);
+
+		this.app.workspace.onLayoutReady(() => {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			if (view?.file) {
+				this.lastActiveMarkdownView = view;
+			}
+		});
+
 		// 2. Define temp audio path
 		const tempAudioDir = this.app.vault.configDir + "/plugins/" + this.manifest.id + "/temp";
 		const tempAudioPath = tempAudioDir + "/tts-temp-audio.mp3";
@@ -38,8 +65,8 @@ export default class EdgeTTSPlugin extends Plugin {
 		// 3. Initialize FileOperationsManager
 		this.fileManager = new FileOperationsManager(this.app, this.settings, tempAudioPath);
 
-		// 4. Clean up any old temp audio file from a previous session
-		await this.fileManager.cleanupTempAudioFile();
+		// 4. Clean up expired temp audio file from a previous session
+		await this.fileManager.cleanupExpiredTempAudioFile(this.settings.tempAudioRetentionDays);
 
 		// 5. Ensure temp directory for audio exists
 		if (!await this.app.vault.adapter.exists(tempAudioDir)) {
@@ -61,63 +88,35 @@ export default class EdgeTTSPlugin extends Plugin {
 			this.app
 		);
 
-		// 8. Initialize FloatingUIManager (we'll set queueUIManager reference later)
-		this.floatingUIManager = new FloatingUIManager({
-			audioManager: this.audioManager,
-			savePositionCallback: async (position) => {
-				this.settings.floatingPlayerPosition = position;
-				await this.saveSettings();
-			},
-			enableQueueFeature: this.settings.enableQueueFeature
-		});
-
-		// 8b. Initialize QueueUIManager (only if queue feature is enabled)
-		if (this.settings.enableQueueFeature) {
-			this.queueUIManager = new QueueUIManager({
-				audioManager: this.audioManager,
-				savePositionCallback: async (position) => {
-					this.settings.queueManagerPosition = position;
-					await this.saveSettings();
+		// 7b. 朗读跟随高亮
+		this.readingHighlighter = new ReadingHighlighter();
+		this.readingHighlighter.setEnabled(this.settings.followReadingHighlight);
+		this.audioManager.setReadingCallbacks(
+			(text, view) => {
+				if (!text) {
+					this.readingHighlighter.clear();
+					return;
 				}
-			});
-
-			// 8c. Connect the queue UI manager to the floating UI manager
-			if (this.queueUIManager) {
-				this.floatingUIManager.setQueueUIManager(this.queueUIManager);
-			}
-		}
+				this.readingHighlighter.start(text, view);
+			},
+			(offset) => this.readingHighlighter.update(offset)
+		);
 
 		// 9. Now, properly set the callbacks in AudioPlaybackManager
 		this.audioManager.setFloatingPlayerCallbacks(
-			(data) => this.floatingUIManager.showPlayer(data), // Pass data through
-			() => this.floatingUIManager.hidePlayer(),
-			(data) => this.floatingUIManager.updatePlayerState(data) // Pass data through
+			(data) => {
+				this.playbackPanelView?.updatePlaybackState(data);
+			},
+			() => {
+				this.playbackPanelView?.updatePlaybackState({ currentTime: 0, duration: 0, isPlaying: false, isLoading: false });
+			},
+			(data) => {
+				this.playbackPanelView?.updatePlaybackState(data);
+			}
 		);
-
-		// 9b. Set up queue change callback to update queue UI (only if queue feature is enabled)
-		if (this.settings.enableQueueFeature && this.queueUIManager) {
-			this.audioManager.setQueueChangeCallback(() => {
-				this.queueUIManager?.updateQueue();
-			});
-
-			// 9c. Set up queue UI update callback for playback state changes
-			this.audioManager.setQueueUIUpdateCallback(() => {
-				this.queueUIManager?.updateQueue();
-			});
-		}
 
 		// 10. Initialize UIManager
 		this.uiManager = new UIManager(this, this.settings, this.audioManager, this.ttsEngine);
-
-		// 11. Set initial floating player position from loaded settings
-		if (this.settings.floatingPlayerPosition) {
-			this.floatingUIManager.setInitialSavedPosition(this.settings.floatingPlayerPosition);
-		}
-
-		// 11b. Set initial queue position from loaded settings (only if queue feature is enabled)
-		if (this.settings.enableQueueFeature && this.queueUIManager && this.settings.queueManagerPosition) {
-			this.queueUIManager.setInitialSavedPosition(this.settings.queueManagerPosition);
-		}
 
 		// 12. Initialize ChunkedProgressManager
 		this.chunkedProgressManager = new ChunkedProgressManager();
@@ -135,11 +134,27 @@ export default class EdgeTTSPlugin extends Plugin {
 			window.setInterval(() => this.monitorTasks(), 1000)
 		);
 
+		this.registerInterval(
+			window.setInterval(() => {
+				this.fileManager.cleanupExpiredTempAudioFile(this.settings.tempAudioRetentionDays);
+			}, 60 * 60 * 1000)
+		);
+
+		// Add command to read notes aloud
+		this.addCommand({
+			id: 'open-playback-panel',
+			name: '打开语音朗读面板',
+			callback: () => {
+				this.activatePlaybackPanel();
+			}
+		});
+
 		// Add command to read notes aloud
 		this.addCommand({
 			id: 'read-note-aloud',
-			name: 'Read note aloud',
+			name: '朗读当前笔记/选区',
 			editorCallback: (editor, view) => {
+				this.activatePlaybackPanel();
 				this.readNoteAloud(editor, view);
 			}
 		});
@@ -148,7 +163,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		if (!Platform.isMobile) {
 			this.addCommand({
 				id: 'generate-mp3',
-				name: 'Generate MP3',
+				name: '生成 MP3 音频',
 				editorCallback: (editor, view) => {
 					this.generateMP3(editor, view);
 				}
@@ -158,7 +173,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		// Add command to stop playback
 		this.addCommand({
 			id: 'stop-tts-playback',
-			name: 'Stop TTS playback',
+			name: '停止语音朗读',
 			callback: () => {
 				this.audioManager.stopPlayback();
 			}
@@ -167,7 +182,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		// Add enhanced keyboard shortcuts for playback control
 		this.addCommand({
 			id: 'pause-resume-playback',
-			name: 'Pause/Resume playback',
+			name: '暂停/继续语音朗读',
 			// hotkeys: [{ modifiers: ['Ctrl'], key: ' ' }], // Ctrl+Space like media players
 			callback: () => {
 				if (this.audioManager.isPlaybackPaused()) {
@@ -180,55 +195,45 @@ export default class EdgeTTSPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'jump-forward-10s',
-			name: 'Jump forward 10 seconds',
+			name: '快进 10 秒',
 			// hotkeys: [{ modifiers: ['Ctrl'], key: 'ArrowRight' }],
 			callback: () => this.audioManager.jumpForward()
 		});
 
 		this.addCommand({
 			id: 'jump-backward-10s',
-			name: 'Jump backward 10 seconds',
+			name: '后退 10 秒',
 			// hotkeys: [{ modifiers: ['Ctrl'], key: 'ArrowLeft' }],
 			callback: () => this.audioManager.jumpBackward()
 		});
 
 		this.addCommand({
 			id: 'read-selected-text',
-			name: 'Read selected text aloud',
+			name: '朗读选中文本',
 			// hotkeys: [{ modifiers: ['Ctrl', 'Shift'], key: 'r' }],
 			editorCallback: (editor, view) => {
 				const selectedText = editor.getSelection();
 				if (selectedText.trim()) {
-					this.audioManager.startPlayback(selectedText);
+					this.audioManager.startPlayback(selectedText, view.file ? `${view.file.basename}（选区）` : '选中文本', { sourceView: view instanceof MarkdownView ? view : null });
 				} else {
-					if (shouldShowNotices(this.settings)) new Notice('No text selected.');
+					if (shouldShowNotices(this.settings)) new Notice('没有选中文本。');
 				}
 			}
 		});
 
 		this.addCommand({
 			id: 'show-floating-playback-controls',
-			name: 'Show floating playback controls',
+			name: '打开语音朗读面板',
 			callback: () => {
-				if (!this.floatingUIManager.getIsPlayerVisible()) {
-					this.floatingUIManager.showPlayer();
-				}
-			}
-		});
-
-		this.addCommand({
-			id: 'reset-floating-player-position',
-			name: 'Reset floating player position',
-			callback: () => {
-				this.floatingUIManager.resetPlayerPosition();
-				if (shouldShowNotices(this.settings)) new Notice('Floating player position reset.');
+				this.activatePlaybackPanel();
 			}
 		});
 
 		this.addCommand({
 			id: 'read-from-cursor',
-			name: 'Read from cursor aloud',
+			name: '从选中处朗读（读到文末）',
 			editorCallback: (editor, view) => {
+				this.activatePlaybackPanel();
 				this.readFromCursor(editor, view);
 			}
 		});
@@ -237,9 +242,9 @@ export default class EdgeTTSPlugin extends Plugin {
 		if (this.settings.enableQueueFeature) {
 			this.addCommand({
 				id: 'add-note-to-queue',
-				name: 'Add current note to playback queue',
+				name: '将当前笔记加入朗读队列',
 				editorCallback: (editor, view) => {
-					const noteTitle = view.file?.basename || 'Untitled';
+					const noteTitle = view.file?.basename || '未命名';
 					const content = editor.getValue();
 					this.audioManager.addToQueue(content, noteTitle);
 				}
@@ -247,21 +252,21 @@ export default class EdgeTTSPlugin extends Plugin {
 
 			this.addCommand({
 				id: 'add-selection-to-queue',
-				name: 'Add selected text to playback queue',
+				name: '将选中文本加入朗读队列',
 				editorCallback: (editor, view) => {
 					const selectedText = editor.getSelection();
 					if (selectedText.trim()) {
-						const noteTitle = view.file?.basename || 'Untitled';
-						this.audioManager.addToQueue(selectedText, `${noteTitle} (selection)`);
+						const noteTitle = view.file?.basename || '未命名';
+						this.audioManager.addToQueue(selectedText, `${noteTitle}（选区）`);
 					} else {
-						if (shouldShowNotices(this.settings)) new Notice('No text selected.');
+						if (shouldShowNotices(this.settings)) new Notice('没有选中文本。');
 					}
 				}
 			});
 
 			this.addCommand({
 				id: 'play-queue',
-				name: 'Play entire queue',
+				name: '播放整个朗读队列',
 				callback: () => {
 					this.audioManager.playQueue();
 				}
@@ -269,7 +274,7 @@ export default class EdgeTTSPlugin extends Plugin {
 
 			this.addCommand({
 				id: 'clear-queue',
-				name: 'Clear playback queue',
+				name: '清空朗读队列',
 				callback: () => {
 					this.audioManager.clearQueue();
 				}
@@ -277,12 +282,12 @@ export default class EdgeTTSPlugin extends Plugin {
 
 			this.addCommand({
 				id: 'show-queue-status',
-				name: 'Show queue status',
+				name: '查看朗读队列状态',
 				callback: () => {
 					const status = this.audioManager.getQueueStatus();
 					const message = status.queue.length === 0
-						? 'Playback queue is empty.'
-						: `Queue has ${status.queue.length} items. ${status.isPlayingFromQueue ? `Currently playing item ${status.currentIndex + 1}.` : 'Not currently playing from queue.'}`;
+						? '朗读队列为空。'
+						: `朗读队列共有 ${status.queue.length} 项。${status.isPlayingFromQueue ? `正在播放第 ${status.currentIndex + 1} 项。` : '当前未从队列播放。'}`;
 					if (this.settings.showNotices) new Notice(message);
 				}
 			});
@@ -291,7 +296,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		// Sleep timer commands
 		this.addCommand({
 			id: 'set-sleep-timer-15min',
-			name: 'Set sleep timer (15 minutes)',
+			name: '设置 15 分钟睡眠定时',
 			callback: () => {
 				this.audioManager.setSleepTimer(15);
 			}
@@ -299,7 +304,7 @@ export default class EdgeTTSPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'set-sleep-timer-30min',
-			name: 'Set sleep timer (30 minutes)',
+			name: '设置 30 分钟睡眠定时',
 			callback: () => {
 				this.audioManager.setSleepTimer(30);
 			}
@@ -307,7 +312,7 @@ export default class EdgeTTSPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'set-sleep-timer-60min',
-			name: 'Set sleep timer (60 minutes)',
+			name: '设置 60 分钟睡眠定时',
 			callback: () => {
 				this.audioManager.setSleepTimer(60);
 			}
@@ -315,46 +320,17 @@ export default class EdgeTTSPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'cancel-sleep-timer',
-			name: 'Cancel sleep timer',
+			name: '取消睡眠定时',
 			callback: () => {
 				this.audioManager.cancelSleepTimer();
 			}
 		});
 
-		// Queue UI management commands (only if queue feature is enabled)
-		if (this.settings.enableQueueFeature && this.queueUIManager) {
-			this.addCommand({
-				id: 'show-queue-manager',
-				name: 'Show queue manager',
-				// hotkeys: [{ modifiers: ['Ctrl', 'Shift'], key: 'q' }],
-				callback: () => {
-					this.queueUIManager?.showQueue();
-				}
-			});
-
-			this.addCommand({
-				id: 'toggle-queue-manager',
-				name: 'Toggle queue manager',
-				callback: () => {
-					this.queueUIManager?.toggleQueueVisibility();
-				}
-			});
-
-			this.addCommand({
-				id: 'reset-queue-position',
-				name: 'Reset queue manager position',
-				callback: () => {
-					this.queueUIManager?.resetQueuePosition();
-					if (this.settings.showNotices) new Notice('Queue manager position reset.');
-				}
-			});
-		}
-
 		// Add command for force chunked generation (useful for testing or manual override, desktop only)
 		if (!Platform.isMobile) {
 			this.addCommand({
 				id: 'force-chunked-mp3-generation',
-				name: 'Force chunked MP3 generation',
+				name: '强制分段生成 MP3',
 				editorCallback: (editor, view) => {
 					const selectedText = editor.getSelection() || editor.getValue();
 					if (selectedText.trim()) {
@@ -362,15 +338,14 @@ export default class EdgeTTSPlugin extends Plugin {
 						const truncationResult = checkAndTruncateContent(selectedText);
 
 						if (truncationResult.wasTruncated) {
-							const limitType = truncationResult.truncationReason === 'words' ? 'word' : 'character';
-							const limitValue = truncationResult.truncationReason === 'words' ? '5,000 words' : '30,000 characters';
+							const limitValue = truncationResult.truncationReason === 'words' ? '5000 词' : '30000 字符';
 
 							if (this.settings.showNotices) {
 								new Notice(
-									`Content exceeds MP3 generation limit (${limitValue}). ` +
-									`Generating MP3 for the first ${truncationResult.finalWordCount.toLocaleString()} words ` +
-									`(${truncationResult.finalCharCount.toLocaleString()} characters). ` +
-									`Original content had ${truncationResult.originalWordCount.toLocaleString()} words.`,
+									`内容超过 MP3 生成上限（${limitValue}），` +
+									`仅为前 ${truncationResult.finalWordCount.toLocaleString()} 词生成 MP3` +
+									`（${truncationResult.finalCharCount.toLocaleString()} 字符），` +
+									`原文共 ${truncationResult.originalWordCount.toLocaleString()} 词。`,
 									8000 // Show notice for 8 seconds
 								);
 							}
@@ -378,7 +353,7 @@ export default class EdgeTTSPlugin extends Plugin {
 
 						this.generateChunkedMP3(truncationResult.content, editor, view.file?.path);
 					} else {
-						if (this.settings.showNotices) new Notice('No text available for chunked generation.');
+						if (this.settings.showNotices) new Notice('没有可用于分段生成的文本。');
 					}
 				}
 			});
@@ -387,7 +362,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		// Debug command for Media Session API (experimental features)
 		this.addCommand({
 			id: 'debug-media-session',
-			name: 'Debug Media Session API support',
+			name: '调试媒体会话 API 支持',
 			callback: () => {
 				const hasMediaSession = 'mediaSession' in navigator;
 				const hasMetadata = hasMediaSession && 'MediaMetadata' in window;
@@ -410,21 +385,90 @@ export default class EdgeTTSPlugin extends Plugin {
 		});
 	}
 
-	async readFromCursor(editor?: Editor, view?: MarkdownView | MarkdownFileInfo): Promise<void> {
+	async activatePlaybackPanel(): Promise<void> {
+		let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_EDGE_TTS_PLAYBACK_PANEL)[0];
+		if (!leaf) {
+			leaf = this.app.workspace.getRightLeaf(false) || this.app.workspace.getLeaf(true);
+			await leaf.setViewState({ type: VIEW_TYPE_EDGE_TTS_PLAYBACK_PANEL, active: true });
+		}
+		this.app.workspace.revealLeaf(leaf);
+		this.playbackPanelView?.refresh();
+	}
+
+	/**
+	 * 解析朗读目标视图：优先当前活动的 Markdown 视图；若焦点在侧边面板上，
+	 * 回退到最近一次活动且仍然打开着的 Markdown 视图；最后才遍历所有叶子兜底。
+	 */
+	getTargetMarkdownView(): MarkdownView | null {
+		const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (active?.file) {
+			this.lastActiveMarkdownView = active;
+			return active;
+		}
+
+		const last = this.lastActiveMarkdownView;
+		if (last?.file) {
+			let stillAttached = false;
+			this.app.workspace.iterateAllLeaves((leaf) => {
+				if (leaf.view === last) stillAttached = true;
+			});
+			if (stillAttached) return last;
+			this.lastActiveMarkdownView = null;
+		}
+
+		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+			if (leaf.view instanceof MarkdownView && leaf.view.file) {
+				return leaf.view;
+			}
+		}
+		return null;
+	}
+
+	async readFromCursor(editor?: Editor, view?: MarkdownView | MarkdownFileInfo): Promise<boolean> {
+		let mdView: MarkdownView | null = view instanceof MarkdownView ? view : null;
+		if (!mdView) mdView = this.getTargetMarkdownView();
+		const sourceTitle = mdView?.file?.basename ?? view?.file?.basename;
 		if (!editor && view) editor = view.editor;
+		if (!editor && mdView) editor = mdView.editor;
 
 		if (!editor) {
-			if (shouldShowNotices(this.settings)) new Notice('No editor or view available.');
-			return;
+			if (shouldShowNotices(this.settings)) new Notice('当前没有可朗读的编辑器或笔记视图。');
+			return false;
 		}
-		const lastLine = editor.lastLine();
-		const lastChar = editor.getLine(lastLine).length;
-		const textFromCursor = editor.getRange(editor.getCursor(), { line: lastLine, ch: lastChar });
-		if (textFromCursor.trim()) {
-			this.audioManager.startPlayback(textFromCursor);
+
+		const content = editor.getValue();
+		let startOffset: number;
+
+		if (mdView?.getMode() === 'preview') {
+			// 阅读视图：编辑器的光标/选区不反映用户在渲染页面上的选择
+			// （这就是"选了字还是从标题开始读"的原因），
+			// 改用渲染层选中的文字回原文定位
+			const domSelection = window.getSelection()?.toString() ?? '';
+			startOffset = locateTextInContent(content, domSelection);
+			if (startOffset < 0) {
+				if (shouldShowNotices(this.settings)) {
+					new Notice(domSelection.trim()
+						? '未能在原文中定位选中的文字，请换一段更有辨识度的文字试试。'
+						: '请先在正文中选中几个字，用于定位朗读起点。');
+				}
+				return false;
+			}
 		} else {
-			if (shouldShowNotices(this.settings)) new Notice('No text from cursor selected or available.');
+			// 编辑视图：选区起点即定位；没有选区时 'from' 就是光标位置，自然兜底
+			startOffset = editor.posToOffset(editor.getCursor('from'));
 		}
+
+		const textFromCursor = content.slice(startOffset);
+		if (!textFromCursor.trim()) {
+			if (shouldShowNotices(this.settings)) new Notice('选中位置之后没有可朗读的文本。');
+			return false;
+		}
+		await this.audioManager.startPlayback(
+			textFromCursor,
+			sourceTitle ? `${sourceTitle}（从选中处）` : '从选中处朗读',
+			{ sourceView: mdView }
+		);
+		return true;
 	}
 
 	/**
@@ -451,12 +495,12 @@ export default class EdgeTTSPlugin extends Plugin {
 					}
 				});
 
-				if (this.settings.showNotices) new Notice('MP3 generation complete');
+				if (this.settings.showNotices) new Notice('MP3 生成完成。');
 			}
 			// Handle failed tasks
 			else if (task.status === TTSTaskStatus.FAILED) {
 				this.mp3GenerationTasks.delete(id);
-				if (this.settings.showNotices) new Notice(`MP3 generation failed: ${task.error || 'Unknown error'}`);
+				if (this.settings.showNotices) new Notice(`MP3 生成失败：${task.error || '未知错误'}`);
 			}
 		}
 
@@ -470,54 +514,71 @@ export default class EdgeTTSPlugin extends Plugin {
 		this.uiManager.updateStatusBar(withControls);
 	}
 
-	async readNoteAloud(editor?: Editor, viewInput?: MarkdownView | MarkdownFileInfo, filePath?: string): Promise<void> {
+	async readNoteAloud(editor?: Editor, viewInput?: MarkdownView | MarkdownFileInfo, filePath?: string): Promise<boolean> {
 		let selectedText = '';
+		let playbackTitle: string | undefined;
+		let sourceView: MarkdownView | null = null;
 
 		if (filePath) {
 			const fileContent = await this.fileManager.extractFileContent(filePath);
 			if (fileContent) {
 				selectedText = fileContent;
+				playbackTitle = filePath.split('/').pop()?.replace(/\.md$/, '');
 			} else {
-				if (this.settings.showNotices) new Notice('Failed to read note aloud.');
-				return;
+				if (this.settings.showNotices) new Notice('朗读失败：无法读取笔记内容。');
+				return false;
 			}
 		} else {
-			const view = viewInput ?? this.app.workspace.getActiveViewOfType(MarkdownView);
+			const view = viewInput ?? this.getTargetMarkdownView();
+			sourceView = view instanceof MarkdownView ? view : null;
 
 			if (!editor && view) editor = view.editor;
 
 			if (editor && view) {
-				selectedText = editor.getSelection() || editor.getValue();
+				const selection = editor.getSelection();
+				const baseName = view.file?.basename;
+				if (selection.trim()) {
+					selectedText = selection;
+					playbackTitle = baseName ? `${baseName}（选区）` : '选区';
+				} else {
+					selectedText = editor.getValue();
+					playbackTitle = baseName;
+				}
 			}
+		}
+
+		if (!selectedText.trim()) {
+			if (shouldShowNotices(this.settings)) new Notice('当前没有可朗读的内容。');
+			return false;
 		}
 
 		// Check content limits and truncate if necessary
 		const truncationResult = checkAndTruncateContent(selectedText);
 
 		if (truncationResult.wasTruncated) {
-			const limitType = truncationResult.truncationReason === 'words' ? 'word' : 'character';
-			const limitValue = truncationResult.truncationReason === 'words' ? '5,000 words' : '30,000 characters';
+			const limitValue = truncationResult.truncationReason === 'words' ? '5000 词' : '30000 字符';
 
 			if (this.settings.showNotices) {
 				new Notice(
-					`Content exceeds playback limit (${limitValue}). ` +
-					`Playing first ${truncationResult.finalWordCount.toLocaleString()} words ` +
-					`(${truncationResult.finalCharCount.toLocaleString()} characters). ` +
-					`Original content had ${truncationResult.originalWordCount.toLocaleString()} words.`,
+					`内容超过播放上限（${limitValue}），` +
+					`本次仅朗读前 ${truncationResult.finalWordCount.toLocaleString()} 词` +
+					`（${truncationResult.finalCharCount.toLocaleString()} 字符），` +
+					`原文共 ${truncationResult.originalWordCount.toLocaleString()} 词。`,
 					8000 // Show notice for 8 seconds
 				);
 			}
 		}
 
 		// Use audio manager for playback with potentially truncated content
-		await this.audioManager.startPlayback(truncationResult.content);
+		await this.audioManager.startPlayback(truncationResult.content, playbackTitle, { sourceView });
+		return true;
 	}
 
 	async generateMP3(editor?: Editor, viewInput?: MarkdownView | MarkdownFileInfo, filePath?: string): Promise<void> {
 		// Check if we're on mobile - MP3 generation is not supported
 		if (Platform.isMobile) {
 			if (this.settings.showNotices) {
-				new Notice('MP3 generation is not supported on mobile devices due to file system limitations. Use audio playback instead.');
+				new Notice('移动端不支持生成 MP3（文件系统限制），请直接使用语音朗读。');
 			}
 			return;
 		}
@@ -529,7 +590,7 @@ export default class EdgeTTSPlugin extends Plugin {
 			if (fileContent) {
 				selectedText = fileContent;
 			} else {
-				if (this.settings.showNotices) new Notice('Failed to generate MP3: could not read file.');
+				if (this.settings.showNotices) new Notice('MP3 生成失败：无法读取笔记内容。');
 				return;
 			}
 		} else {
@@ -543,7 +604,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		}
 
 		if (!selectedText.trim()) {
-			if (this.settings.showNotices) new Notice('No text selected or available.');
+			if (this.settings.showNotices) new Notice('没有选中文本或可朗读内容。');
 			return;
 		}
 
@@ -551,15 +612,14 @@ export default class EdgeTTSPlugin extends Plugin {
 		const truncationResult = checkAndTruncateContent(selectedText);
 
 		if (truncationResult.wasTruncated) {
-			const limitType = truncationResult.truncationReason === 'words' ? 'word' : 'character';
-			const limitValue = truncationResult.truncationReason === 'words' ? '5,000 words' : '30,000 characters';
+			const limitValue = truncationResult.truncationReason === 'words' ? '5000 词' : '30000 字符';
 
 			if (this.settings.showNotices) {
 				new Notice(
-					`Content exceeds MP3 generation limit (${limitValue}). ` +
-					`Generating MP3 for the first ${truncationResult.finalWordCount.toLocaleString()} words ` +
-					`(${truncationResult.finalCharCount.toLocaleString()} characters). ` +
-					`Original content had ${truncationResult.originalWordCount.toLocaleString()} words.`,
+					`内容超过 MP3 生成上限（${limitValue}），` +
+					`仅为前 ${truncationResult.finalWordCount.toLocaleString()} 词生成 MP3` +
+					`（${truncationResult.finalCharCount.toLocaleString()} 字符），` +
+					`原文共 ${truncationResult.originalWordCount.toLocaleString()} 词。`,
 					8000 // Show notice for 8 seconds
 				);
 			}
@@ -576,7 +636,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		}
 
 		try {
-			if (this.settings.showNotices) new Notice('Starting MP3 generation in background...');
+			if (this.settings.showNotices) new Notice('已在后台开始生成 MP3…');
 
 			// Create a background task for MP3 generation
 			const task = this.ttsEngine.createTask(contentToProcess, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
@@ -592,7 +652,7 @@ export default class EdgeTTSPlugin extends Plugin {
 			});
 		} catch (error) {
 			console.error('Error starting MP3 generation:', error);
-			if (this.settings.showNotices) new Notice('Failed to start MP3 generation.');
+			if (this.settings.showNotices) new Notice('无法启动 MP3 生成。');
 		}
 	}
 
@@ -603,7 +663,7 @@ export default class EdgeTTSPlugin extends Plugin {
 		// Check if we're on mobile - MP3 generation is not supported
 		if (Platform.isMobile) {
 			if (this.settings.showNotices) {
-				new Notice('MP3 generation is not supported on mobile devices due to file system limitations. Use audio playback instead.');
+				new Notice('移动端不支持生成 MP3（文件系统限制），请直接使用语音朗读。');
 			}
 			return;
 		}
@@ -635,7 +695,7 @@ export default class EdgeTTSPlugin extends Plugin {
 				}
 
 				if (this.settings.showNotices) {
-					new Notice('Chunked MP3 generation completed successfully!');
+					new Notice('分段 MP3 生成完成！');
 				}
 
 				// Hide progress after a delay to show completion state
@@ -645,7 +705,7 @@ export default class EdgeTTSPlugin extends Plugin {
 			} else {
 				// Error case - progress manager already shows error state
 				if (this.settings.showNotices) {
-					new Notice('Failed to generate chunked MP3.');
+					new Notice('分段 MP3 生成失败。');
 				}
 				// Hide progress after a longer delay for error state
 				setTimeout(() => {
@@ -660,7 +720,7 @@ export default class EdgeTTSPlugin extends Plugin {
 			});
 
 			if (this.settings.showNotices) {
-				new Notice('Failed to generate chunked MP3.');
+				new Notice('分段 MP3 生成失败。');
 			}
 
 			// Hide progress after a delay for error state
@@ -687,6 +747,13 @@ export default class EdgeTTSPlugin extends Plugin {
 			this.settings.textFiltering.replaceComparisonSymbols = DEFAULT_SETTINGS.textFiltering.replaceComparisonSymbols;
 		}
 
+		if (typeof this.settings.tempAudioRetentionDays === 'undefined') {
+			this.settings.tempAudioRetentionDays = DEFAULT_SETTINGS.tempAudioRetentionDays;
+		}
+
+		// 迁移：悬浮播放器已移除，该遗留开关若为 true 会冻结面板刷新，强制关闭
+		this.settings.disablePlaybackControlPopover = false;
+
 		// Ensure symbolReplacement settings exist for backward compatibility
 		if (!this.settings.symbolReplacement) {
 			this.settings.symbolReplacement = DEFAULT_SETTINGS.symbolReplacement;
@@ -706,43 +773,16 @@ export default class EdgeTTSPlugin extends Plugin {
 		this.fileManager.updateSettings(this.settings);
 		this.uiManager.updateSettings(this.settings);
 		this.ttsEngine.updateSettings(this.settings);
-		this.floatingUIManager.updateQueueFeatureEnabled(this.settings.enableQueueFeature);
+		this.readingHighlighter.setEnabled(this.settings.followReadingHighlight);
 	}
 
 	onunload() {
 		console.log('Unloading Obsidian Edge TTS Plugin');
+		this.readingHighlighter.clear();
 		this.uiManager.removePluginRibbonIcon();
 		this.audioManager.stopPlayback(); // This will also trigger hidePlayer if popover is not disabled, which saves position
 		this.uiManager.removeStatusBarButton();
 
-		// Save positions one last time on unload
-		const currentPlayerPosition = this.floatingUIManager.getCurrentPosition();
-		const currentQueuePosition = this.queueUIManager?.getCurrentPosition();
-		let shouldSave = false;
-
-		if (currentPlayerPosition &&
-			(this.settings.floatingPlayerPosition?.x !== currentPlayerPosition.x ||
-				this.settings.floatingPlayerPosition?.y !== currentPlayerPosition.y)) {
-			this.settings.floatingPlayerPosition = currentPlayerPosition;
-			shouldSave = true;
-		}
-
-		if (currentQueuePosition &&
-			(this.settings.queueManagerPosition?.x !== currentQueuePosition.x ||
-				this.settings.queueManagerPosition?.y !== currentQueuePosition.y)) {
-			this.settings.queueManagerPosition = currentQueuePosition;
-			shouldSave = true;
-		}
-
-		if (shouldSave) {
-			// Directly save data to avoid triggering full saveSettings and potential side effects during unload
-			this.saveData(this.settings).catch(error => console.error("Failed to save UI positions on unload:", error));
-		}
-
-		this.floatingUIManager.destroy();
-		if (this.queueUIManager) {
-			this.queueUIManager.destroy();
-		}
 		this.chunkedProgressManager.destroy();
 
 		// No async cleanup in onunload for the temp file.

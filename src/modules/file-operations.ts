@@ -57,6 +57,9 @@ export class FileOperationsManager {
   private app: any;
   private settings: EdgeTTSPluginSettings;
   private tempAudioPath: string | null = null;
+  // 临时文件读写/删除必须串行执行：上一轮播放的异步删除
+  // 可能晚于下一轮的写入落盘，把刚生成的音频删掉
+  private tempFileQueue: Promise<unknown> = Promise.resolve();
 
   constructor(app: any, settings: EdgeTTSPluginSettings, tempAudioPath?: string) {
     this.app = app;
@@ -64,6 +67,12 @@ export class FileOperationsManager {
     if (tempAudioPath) {
       this.tempAudioPath = tempAudioPath;
     }
+  }
+
+  private enqueueTempFileOp<T>(op: () => Promise<T>): Promise<T> {
+    const result = this.tempFileQueue.then(op, op);
+    this.tempFileQueue = result.catch(() => { /* 保持队列可用 */ });
+    return result;
   }
 
   /**
@@ -108,18 +117,18 @@ export class FileOperationsManager {
           editor.replaceRange(embedLink, cursorPosition);
         }
 
-        if (this.settings.showNotices) new Notice('MP3 embedded after the selected text.');
+        if (this.settings.showNotices) new Notice('MP3 已嵌入到选中文本之后。');
       } else {
         if (!filePath) {
           console.error('Error embedding MP3 in note due to filePath and editor not being passed to embedMP3InNote');
-          if (this.settings.showNotices) new Notice('Failed to embed MP3 in note.');
+          if (this.settings.showNotices) new Notice('MP3 嵌入笔记失败。');
           return;
         }
 
         // Fallback for non-editor scenarios
         const file = this.app.vault.getAbstractFileByPath(filePath);
         if (!(file instanceof TFile)) {
-          if (this.settings.showNotices) new Notice(`File not found or is not a valid markdown file: ${filePath}`);
+          if (this.settings.showNotices) new Notice(`找不到文件或不是有效的 Markdown 文件：${filePath}`);
           return;
         }
 
@@ -135,11 +144,11 @@ export class FileOperationsManager {
         // Write the updated content back to the note
         await this.app.vault.modify(file, updatedContent);
 
-        if (this.settings.showNotices) new Notice('MP3 embedded in note.');
+        if (this.settings.showNotices) new Notice('MP3 已嵌入笔记。');
       }
     } catch (error) {
       console.error('Error embedding MP3 in note:', error);
-      if (this.settings.showNotices) new Notice('Failed to embed MP3 in note.');
+      if (this.settings.showNotices) new Notice('MP3 嵌入笔记失败。');
     }
   }
 
@@ -223,15 +232,15 @@ export class FileOperationsManager {
       if (adapter instanceof FileSystemAdapter) {
         const basePath = adapter.getBasePath();
         const absoluteFilePath = joinPaths(basePath, folderPath, fileName);
-        if (this.settings.showNotices) new Notice(`MP3 saved to: ${absoluteFilePath}`);
+        if (this.settings.showNotices) new Notice(`MP3 已保存到：${absoluteFilePath}`);
       } else {
-        if (this.settings.showNotices) new Notice(`MP3 saved to: ${relativeFilePath}`);
+        if (this.settings.showNotices) new Notice(`MP3 已保存到：${relativeFilePath}`);
       }
 
       return relativeFilePath;
     } catch (error) {
       console.error('Error saving MP3:', error);
-      if (this.settings.showNotices) new Notice('Failed to save MP3 file.');
+      if (this.settings.showNotices) new Notice('MP3 保存失败。');
       return null;
     }
   }
@@ -241,6 +250,10 @@ export class FileOperationsManager {
    * Returns the absolute path if successful, null otherwise.
    */
   async saveTempAudioFile(buffer: Buffer | Uint8Array): Promise<string | null> {
+    return this.enqueueTempFileOp(() => this.saveTempAudioFileInternal(buffer));
+  }
+
+  private async saveTempAudioFileInternal(buffer: Buffer | Uint8Array): Promise<string | null> {
     // On mobile, temp file saving is not supported
     if (Platform.isMobile) {
       console.log('Temporary file saving is not supported on mobile platforms.');
@@ -249,14 +262,14 @@ export class FileOperationsManager {
 
     if (!this.tempAudioPath) {
       console.error('Temporary audio path is not set in FileOperationsManager.');
-      if (this.settings.showNotices) new Notice('Failed to save temporary audio: path not set.');
+      if (this.settings.showNotices) new Notice('临时音频保存失败：路径未设置。');
       return null;
     }
 
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) {
       console.error('File system adapter not available for temp audio.');
-      if (this.settings.showNotices) new Notice('Unable to save temporary audio file.');
+      if (this.settings.showNotices) new Notice('无法保存临时音频文件。');
       return null;
     }
 
@@ -287,7 +300,7 @@ export class FileOperationsManager {
       return this.app.vault.adapter.getResourcePath(this.tempAudioPath);
     } catch (error) {
       console.error('Error saving temporary audio file:', error);
-      if (this.settings.showNotices) new Notice('Failed to save temporary audio file.');
+      if (this.settings.showNotices) new Notice('临时音频保存失败。');
       return null;
     }
   }
@@ -311,6 +324,10 @@ export class FileOperationsManager {
    * Cleans up the temporary audio file.
    */
   async cleanupTempAudioFile(): Promise<void> {
+    return this.enqueueTempFileOp(() => this.cleanupTempAudioFileInternal());
+  }
+
+  private async cleanupTempAudioFileInternal(): Promise<void> {
     // Temp files not supported on mobile
     if (Platform.isMobile) {
       return;
@@ -331,14 +348,36 @@ export class FileOperationsManager {
     }
   }
 
-  /**
- * Generate a unique filename by checking for conflicts and appending (1), (2), etc.
- * Similar to how most operating systems handle duplicate filenames.
- */
+  async cleanupExpiredTempAudioFile(retentionDays: number): Promise<void> {
+    if (Platform.isMobile) {
+      return;
+    }
+
+    if (!this.tempAudioPath) return;
+
+    const adapter = this.app.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter)) return;
+
+    try {
+      if (!await adapter.exists(this.tempAudioPath)) return;
+
+      const fileStats = await adapter.stat(this.tempAudioPath);
+      if (!fileStats?.mtime) return;
+
+      const safeRetentionDays = Math.max(1, retentionDays || 1);
+      const retentionMs = safeRetentionDays * 24 * 60 * 60 * 1000;
+      if (Date.now() - fileStats.mtime > retentionMs) {
+        await adapter.remove(this.tempAudioPath);
+      }
+    } catch (error) {
+      console.error('Error cleaning up expired temporary audio file:', error);
+    }
+  }
+
   private async generateUniqueFileName(folderPath: string, baseFileName: string): Promise<string> {
-    const normalizedFolderPath = normalizePath(folderPath);
     let fileName = baseFileName;
     let counter = 1;
+    const normalizedFolderPath = normalizePath(folderPath);
     const maxAttempts = 100; // Safety limit
 
     // Keep checking if the file exists and increment counter until we find a unique name
@@ -385,4 +424,4 @@ export class FileOperationsManager {
   updateSettings(settings: EdgeTTSPluginSettings): void {
     this.settings = settings;
   }
-} 
+}

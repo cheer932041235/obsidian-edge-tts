@@ -15,6 +15,8 @@ export interface EdgeTTSPluginSettings {
   selectedVoice: string;
   customVoice: string;
   playbackSpeed: number;
+  tempAudioRetentionDays: number;
+  followReadingHighlight: boolean;
 
   showNotices: boolean;
   showStatusBarButton: boolean;
@@ -55,21 +57,29 @@ export interface EdgeTTSPluginSettings {
     };
   };
 
-  // overrideAmpersandEscape: boolean; // No longer needed - edge-tts-universal handles XML escaping internally
-  floatingPlayerPosition: { x: number; y: number } | null;
+  // 遗留字段：悬浮播放器已移除，仅为兼容 audio-playback 内部的 UI 回调开关保留，
+  // loadSettings 会强制其为 false（true 会冻结面板刷新）
   disablePlaybackControlPopover: boolean;
   enableReplayOption: boolean;
   enableQueueFeature: boolean;
-  queueManagerPosition: { x: number; y: number } | null;
   autoPauseOnWindowBlur: boolean;
 
   // Experimental and mobile-specific features
   enableExperimentalFeatures: boolean;
   reducedNoticesOnMobile: boolean;
+  proxyUrl: string;
 }
 
 // Top voices to be displayed in the dropdown
 export const TOP_VOICES = [
+  'zh-CN-XiaoxiaoNeural',
+  'zh-CN-YunxiNeural',
+  'zh-CN-YunjianNeural',
+  'zh-CN-XiaoyiNeural',
+  'zh-CN-YunyangNeural',
+  'zh-CN-YunxiaNeural',
+  'zh-CN-liaoning-XiaobeiNeural',
+  'zh-CN-shaanxi-XiaoniNeural',
   'en-US-AvaMultilingualNeural',
   'en-US-BrianMultilingualNeural',
   'en-US-AndrewNeural',
@@ -85,9 +95,11 @@ export const TOP_VOICES = [
 ];
 
 export const DEFAULT_SETTINGS: EdgeTTSPluginSettings = {
-  selectedVoice: 'en-US-AvaNeural',
+  selectedVoice: 'zh-CN-XiaoxiaoNeural',
   customVoice: '',
   playbackSpeed: 1.0,
+  tempAudioRetentionDays: 1,
+  followReadingHighlight: true,
 
   showNotices: true,
   showStatusBarButton: true,
@@ -129,16 +141,15 @@ export const DEFAULT_SETTINGS: EdgeTTSPluginSettings = {
   },
 
   // overrideAmpersandEscape: false, // No longer needed - edge-tts-universal handles XML escaping internally
-  floatingPlayerPosition: null,
   disablePlaybackControlPopover: false,
   enableReplayOption: true,
   enableQueueFeature: true,
-  queueManagerPosition: null,
   autoPauseOnWindowBlur: false,
 
   // Experimental and mobile-specific features
   enableExperimentalFeatures: false,
   reducedNoticesOnMobile: true, // Default to true for better mobile UX
+  proxyUrl: '',
 }
 
 export const defaultSelectedTextMp3Name = 'note';
@@ -155,7 +166,6 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    // Add a text notice about sampling voices
     const inbetweenInfo = containerEl.createEl('div', {
       cls: 'edge-tts-info-div'
     })
@@ -164,15 +174,15 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
     const secondLink = document.createElement('a');
     secondLink.href = 'https://tts.travisvn.com';
     secondLink.text = 'tts.travisvn.com';
-    infoText.append('You can sample available voices at ');
+    infoText.append('可在这里试听和查询可用音色：');
     infoText.append(secondLink);
 
     inbetweenInfo.appendChild(infoText)
 
     // Dropdown for top voices
     new Setting(containerEl)
-      .setName('Select voice')
-      .setDesc('Choose from the top voices.')
+      .setName('常用音色')
+      .setDesc('优先选择中文音色；如需更多音色，可在下方填写自定义音色名称。')
       .setClass('default-style')
       .addDropdown(dropdown => {
         TOP_VOICES.forEach(voice => {
@@ -189,17 +199,17 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
     const link = document.createElement('a');
     link.href = 'https://tts.travisvn.com';
     link.text = 'tts.travisvn.com';
-    patternFragment.append('(OPTIONAL) Enter custom voice. Visit ');
+    patternFragment.append('可选：填写自定义音色名称。可访问 ');
     patternFragment.append(link);
-    patternFragment.append(' for list of options. ');
-    patternFragment.append('Leave empty to use the selected voice above.');
+    patternFragment.append(' 查询音色列表。');
+    patternFragment.append('留空则使用上方选择的常用音色。');
 
     // Text input for custom voice
     new Setting(containerEl)
-      .setName('Custom voice')
+      .setName('自定义音色')
       .setDesc(patternFragment)
       .addText(text => {
-        text.setPlaceholder('e.g., fr-FR-HenriNeural');
+        text.setPlaceholder('例如：zh-CN-XiaoxiaoNeural');
         text.setValue(this.plugin.settings.customVoice);
         text.onChange(async (value) => {
           this.plugin.settings.customVoice = value;
@@ -209,8 +219,8 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
 
     // Slider for playback speed
     new Setting(containerEl)
-      .setName('Playback speed')
-      .setDesc('Change playback speed multiplier (ex. 0.5 = 0.5x playback speed (50% speed)). Default = 1.0')
+      .setName('朗读速度')
+      .setDesc('调整朗读速度倍数，例如 0.8 表示较慢，1.2 表示较快，默认 1.0。实时播放随时可调；注意：导出 MP3 时会按当前语速固化进音频文件。')
       .addSlider(slider => {
         slider.setLimits(0.5, 2.0, 0.1);
         slider.setValue(this.plugin.settings.playbackSpeed);
@@ -222,10 +232,35 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
         slider.showTooltip();
       });
 
+    new Setting(containerEl)
+      .setName('朗读跟随高亮')
+      .setDesc('朗读时高亮当前正在读的句子并自动滚动跟随。位置按语速估算，可能有少量偏差。面板里也有开关。')
+      .addToggle(toggle => {
+        toggle.setValue(this.plugin.settings.followReadingHighlight);
+        toggle.onChange(async (value) => {
+          this.plugin.settings.followReadingHighlight = value;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('临时语音保留天数')
+      .setDesc('超过该天数的朗读临时音频会自动删除，默认 1 天。')
+      .addSlider(slider => {
+        slider.setLimits(1, 30, 1);
+        slider.setValue(this.plugin.settings.tempAudioRetentionDays);
+        slider.onChange(async (value) => {
+          this.plugin.settings.tempAudioRetentionDays = value;
+          await this.plugin.saveSettings();
+        });
+        slider.setDynamicTooltip();
+        slider.showTooltip();
+      });
+
     // Notice toggle setting
     new Setting(containerEl)
-      .setName('Show notices')
-      .setDesc('Toggle notices for processing status and errors.')
+      .setName('显示通知')
+      .setDesc('显示语音生成状态、错误提示等通知。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.showNotices);
         toggle.onChange(async (value) => {
@@ -236,8 +271,8 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
 
     // Status toggle setting
     new Setting(containerEl)
-      .setName('Show status bar button')
-      .setDesc('Toggle playback button in the status bar.')
+      .setName('显示状态栏按钮')
+      .setDesc('在 Obsidian 状态栏显示语音朗读入口。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.showStatusBarButton);
         toggle.onChange(async (value) => {
@@ -253,8 +288,8 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
 
     // Menu items toggle setting
     new Setting(containerEl)
-      .setName('Show file and editor menu items')
-      .setDesc('Toggle menu items in the file and editor menus.')
+      .setName('显示右键菜单项')
+      .setDesc('在文件和编辑器右键菜单中显示朗读相关操作。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.showMenuItems);
         toggle.onChange(async (value) => {
@@ -263,69 +298,54 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
           if (value) {
             this.plugin.uiManager.addPluginMenuItems();
           } else {
-            new Notice('Menu items will be removed after the next reload.');
+            new Notice('菜单项将在下次重载后移除。');
           }
-        });
-      });
-
-    // New setting for disabling playback control popover
-    new Setting(containerEl)
-      .setName('Disable floating playback controls')
-      .setDesc('Hide the floating playback control popover during audio playback.')
-      .addToggle(toggle => {
-        toggle.setValue(this.plugin.settings.disablePlaybackControlPopover);
-        toggle.onChange(async (value) => {
-          this.plugin.settings.disablePlaybackControlPopover = value;
-          await this.plugin.saveSettings();
-          // Optionally, inform the user or trigger UI update if needed immediately
-          new Notice(`Floating playback controls ${value ? 'disabled' : 'enabled'}.`);
         });
       });
 
     // New setting for enabling replay option
     new Setting(containerEl)
-      .setName('Enable replay option')
-      .setDesc('Keep playback controls open after audio finishes to allow replaying.')
+      .setName('启用重播选项')
+      .setDesc('朗读结束后保留播放控制，方便重新播放。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.enableReplayOption);
         toggle.onChange(async (value) => {
           this.plugin.settings.enableReplayOption = value;
           await this.plugin.saveSettings();
-          new Notice(`Replay option ${value ? 'enabled' : 'disabled'}.`);
+          new Notice(`重播选项已${value ? '启用' : '关闭'}。`);
         });
       });
 
     // New setting for enabling queue feature
     new Setting(containerEl)
-      .setName('Enable queue feature')
-      .setDesc('Enable the playback queue functionality including queue manager and queue-related commands.')
+      .setName('启用朗读队列')
+      .setDesc('启用"加入队列/播放队列/清空队列"等命令，多篇笔记排队连播。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.enableQueueFeature);
         toggle.onChange(async (value) => {
           this.plugin.settings.enableQueueFeature = value;
           await this.plugin.saveSettings();
-          new Notice(`Queue feature ${value ? 'enabled' : 'disabled'}. Restart Obsidian to fully apply changes.`);
+          new Notice(`朗读队列已${value ? '启用' : '关闭'}，重启 Obsidian 后完全生效。`);
         });
       });
 
     // New setting for auto-pause on window blur
     new Setting(containerEl)
-      .setName('Auto-pause on window focus loss')
-      .setDesc('Automatically pause playback when Obsidian loses focus and resume when it regains focus.')
+      .setName('窗口失焦时自动暂停')
+      .setDesc('当 Obsidian 失去焦点时自动暂停，重新获得焦点后继续播放。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.autoPauseOnWindowBlur);
         toggle.onChange(async (value) => {
           this.plugin.settings.autoPauseOnWindowBlur = value;
           await this.plugin.saveSettings();
-          new Notice(`Auto-pause on focus loss ${value ? 'enabled' : 'disabled'}.`);
+          new Notice(`失焦自动暂停已${value ? '启用' : '关闭'}。`);
         });
       });
 
-    containerEl.createEl('h3', { text: 'Saving .mp3 of narration' });
+    containerEl.createEl('h3', { text: '保存 MP3 朗读文件' });
 
     // Only show MP3 generation options on desktop
     if (!Platform.isMobile) {
-      // Add information about chunked generation
       const chunkedInfo = containerEl.createEl('div', {
         cls: 'edge-tts-info-div'
       });
@@ -334,31 +354,30 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
       chunkedInfoText.style.fontSize = '13px';
       chunkedInfoText.style.color = 'var(--text-muted)';
       chunkedInfoText.innerHTML = `
-        <strong>Note:</strong> For long notes (text exceeding 4096 bytes), MP3 generation will automatically use 
-        a chunked approach. This splits the text into smaller parts (max 4096 bytes each), generates audio for each part, then combines them. 
-        A progress indicator will show the status of each chunk during generation.
+        <strong>提示：</strong>长笔记生成 MP3 时会自动分段处理，每段生成完成后再合并。
+        生成过程中会显示进度，适合导出较长文章的朗读音频。
       `;
       chunkedInfo.appendChild(chunkedInfoText);
 
       new Setting(containerEl)
-        .setName('Generate MP3 file')
-        .setDesc('Enable option to select "Generate MP3" in the file and editor menus.')
+        .setName('启用 MP3 生成')
+        .setDesc('在文件和编辑器菜单中显示“生成 MP3”选项。')
         .addToggle(toggle => {
           toggle.setValue(this.plugin.settings.generateMP3);
           toggle.onChange(async (value) => {
             this.plugin.settings.generateMP3 = value;
             await this.plugin.saveSettings();
             if (!value) {
-              new Notice('Menu items will be removed after the next reload.');
+              new Notice('菜单项将在下次重载后移除。');
             }
           });
         });
 
       new Setting(containerEl)
-        .setName('Output folder')
-        .setDesc('Specify the folder to save generated MP3 files.')
+        .setName('输出文件夹')
+        .setDesc('指定生成的 MP3 文件保存位置。')
         .addText(text => {
-          text.setPlaceholder('e.g., Note Narration Audio')
+          text.setPlaceholder('例如：Note Narration Audio')
             .setValue(this.plugin.settings.outputFolder)
             .onChange(async (value) => {
               this.plugin.settings.outputFolder = value.trim();
@@ -367,8 +386,8 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
         });
 
       new Setting(containerEl)
-        .setName('Embed MP3 in note')
-        .setDesc('Embed a link to the generated MP3 file in the note.')
+        .setName('将 MP3 嵌入笔记')
+        .setDesc('生成后在当前笔记中插入 MP3 文件链接。')
         .addToggle(toggle => {
           toggle.setValue(this.plugin.settings.embedInNote);
           toggle.onChange(async (value) => {
@@ -378,8 +397,8 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
         });
 
       new Setting(containerEl)
-        .setName('Replace spaces in filenames')
-        .setDesc('Replaces spaces in mp3 file name with underscores (used for system compatibility).')
+        .setName('替换文件名空格')
+        .setDesc('将 MP3 文件名中的空格替换为下划线，提高系统兼容性。')
         .addToggle(toggle => {
           toggle.setValue(this.plugin.settings.replaceSpacesInFilenames);
           toggle.onChange(async (value) => {
@@ -388,7 +407,6 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
           });
         });
     } else {
-      // Show mobile notice
       const mobileNotice = containerEl.createEl('div', {
         cls: 'edge-tts-info-div'
       });
@@ -397,92 +415,51 @@ export class EdgeTTSPluginSettingTab extends PluginSettingTab {
       mobileNoticeText.style.fontSize = '13px';
       mobileNoticeText.style.color = 'var(--text-muted)';
       mobileNoticeText.innerHTML = `
-        <strong>Note:</strong> MP3 file generation is not available on mobile devices due to file system limitations. 
-        However, you can still use the audio playback feature to listen to your notes.
+        <strong>提示：</strong>移动端受文件系统限制，暂不支持生成 MP3。
+        你仍然可以使用朗读播放功能收听笔记。
       `;
       mobileNotice.appendChild(mobileNoticeText);
     }
 
-    // --- Add Mobile App Section --- 
-    const mobileAppSection = containerEl.createDiv({ cls: 'edge-tts-mobile-app-section' });
-    mobileAppSection.createEl('h3', { text: '📱 Mobile support' });
-    mobileAppSection.createEl('p', {
-      text: 'Create audio narration for your Obsidian notes using our free mobile app.'
-    });
+    containerEl.createEl('h3', { text: '高级设置' });
 
-    const buttonContainer = mobileAppSection.createDiv({ cls: 'edge-tts-app-store-buttons' });
-
-    // Google Play Button
-    const googlePlayButton = buttonContainer.createEl('a', {
-      cls: 'edge-tts-app-store-button',
-      href: APP_STORE_LINKS.googlePlay,
-      attr: { target: '_blank', rel: 'noopener' }
-    });
-    // Set SVG Icon from imported file
-    googlePlayButton.innerHTML = googlePlayIconSvg;
-    const googlePlaySvgElement = googlePlayButton.querySelector('svg');
-    if (googlePlaySvgElement) {
-      googlePlaySvgElement.addClass('edge-tts-app-store-icon'); // Add a common class if needed for sizing
+    if (!Platform.isMobile) {
+      new Setting(containerEl)
+        .setName('HTTP 代理地址')
+        .setDesc('桌面端连接微软 TTS 服务时使用的代理地址；Clash 默认可用 http://127.0.0.1:7897。留空则直连。')
+        .addText(text => {
+          text
+            .setPlaceholder('http://127.0.0.1:7897')
+            .setValue(this.plugin.settings.proxyUrl || '')
+            .onChange(async (value) => {
+              this.plugin.settings.proxyUrl = value.trim();
+              await this.plugin.saveSettings();
+            });
+        });
     }
-    googlePlayButton.createSpan({ text: 'Google Play' });
 
-    // Apple App Store Button
-    const appleStoreButton = buttonContainer.createEl('a', {
-      cls: 'edge-tts-app-store-button',
-      href: APP_STORE_LINKS.appleAppStore,
-      attr: { target: '_blank', rel: 'noopener' }
-    });
-    // Set SVG Icon from imported file
-    appleStoreButton.innerHTML = appleAppStoreIconSvg;
-    const appleStoreSvgElement = appleStoreButton.querySelector('svg');
-    if (appleStoreSvgElement) {
-      appleStoreSvgElement.addClass('edge-tts-app-store-icon'); // Add a common class if needed for sizing
-    }
-    appleStoreButton.createSpan({ text: 'App Store' });
-    // --- End Mobile App Section ---
-
-    const starContainer = containerEl.createEl('div', { cls: 'edge-tts-star-section' });
-    starContainer.createEl('p', {
-      text: 'Please star this project on GitHub if you find it useful ⭐️',
-      cls: 'edge-tts-star-message'
-    });
-
-    starContainer.createEl('a', {
-      text: 'GitHub: Edge TTS Plugin',
-      href: 'https://github.com/travisvn/obsidian-edge-tts',
-      cls: 'external-link',
-      attr: {
-        target: '_blank',
-        rel: 'noopener'
-      }
-    });
-
-    containerEl.createEl('h3', { text: 'Advanced settings' });
-
-    // Experimental features toggle
     new Setting(containerEl)
-      .setName('Enable experimental features')
-      .setDesc('Enable access to experimental features that may not be fully stable. These features are gated behind this toggle for safety.')
+      .setName('启用实验功能')
+      .setDesc('开启尚未完全稳定的实验功能。普通使用建议保持关闭。')
       .addToggle(toggle => {
         toggle.setValue(this.plugin.settings.enableExperimentalFeatures);
         toggle.onChange(async (value) => {
           this.plugin.settings.enableExperimentalFeatures = value;
           await this.plugin.saveSettings();
-          new Notice(`Experimental features ${value ? 'enabled' : 'disabled'}.`);
+          new Notice(`实验功能已${value ? '启用' : '关闭'}。`);
         });
       });
 
-    // Mobile-specific settings
     if (Platform.isMobile) {
       new Setting(containerEl)
-        .setName('Reduced notices on mobile')
-        .setDesc('Show fewer notification popups on mobile devices to reduce screen clutter. Disable this for more verbose feedback.')
+        .setName('移动端减少通知')
+        .setDesc('减少移动端弹窗通知，降低屏幕干扰。关闭后会显示更详细反馈。')
         .addToggle(toggle => {
           toggle.setValue(this.plugin.settings.reducedNoticesOnMobile);
           toggle.onChange(async (value) => {
             this.plugin.settings.reducedNoticesOnMobile = value;
             await this.plugin.saveSettings();
-            new Notice(`Mobile notices ${value ? 'reduced' : 'verbose'}.`);
+            new Notice(`移动端通知已切换为${value ? '精简' : '详细'}模式。`);
           });
         });
     }

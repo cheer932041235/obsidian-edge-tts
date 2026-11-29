@@ -469,3 +469,100 @@ export function shouldShowNotices(settings: EdgeTTSPluginSettings): boolean {
   // Otherwise, show notices
   return true;
 }
+
+// ==================== TTS 文本切分（播放与 MP3 生成共用） ====================
+
+const ttsTextEncoder = new TextEncoder();
+
+/**
+ * UTF-8 字节数。比 new Blob([str]).size 快一个数量级且无对象分配——
+ * 旧实现在长文切分时每个词/句都建一个 Blob，是 O(n²) 级的开销。
+ */
+export function getUtf8ByteSize(text: string): number {
+  return ttsTextEncoder.encode(text).length;
+}
+
+/**
+ * 按中英文句末标点/换行零宽切句：所有片段拼接后与原文完全一致。
+ * 旧实现只认"英文标点+空格"，中文"。！？"后没有空格导致整段无法切分。
+ */
+export function splitIntoSentencePieces(text: string): string[] {
+  return text.split(/(?<=[.!?。！？；;\n])/);
+}
+
+/** 对没有任何标点的超长片段按字节上限硬切（无标点中文长段落的兜底） */
+function hardSliceByBytes(text: string, maxBytes: number): string[] {
+  const pieces: string[] = [];
+  let piece = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const chBytes = getUtf8ByteSize(ch);
+    if (piece && bytes + chBytes > maxBytes) {
+      pieces.push(piece);
+      piece = '';
+      bytes = 0;
+    }
+    piece += ch;
+    bytes += chBytes;
+  }
+  if (piece) pieces.push(piece);
+  return pieces;
+}
+
+/**
+ * 把长文本切成不超过 maxBytes（UTF-8 字节）的 TTS 片段。
+ * 保证任何输入（含无空格的长中文段落）都不会产出超限块——
+ * 超限块会被 Edge TTS 拒绝，表现为"第 x 段语音生成失败"。
+ *
+ * @param firstChunkMaxBytes 首块字节上限（可选）。设小值可让第一段语音
+ *   更快生成、更快开播（首响优化）；后续块仍按 maxBytes 切。
+ */
+export function splitTextForTTS(text: string, maxBytes: number, firstChunkMaxBytes?: number): string[] {
+  const chunks: string[] = [];
+  let current = '';
+  let currentBytes = 0;
+
+  const flush = () => {
+    if (current.trim()) chunks.push(current);
+    current = '';
+    currentBytes = 0;
+  };
+
+  for (const sentence of splitIntoSentencePieces(text)) {
+    const pieces = getUtf8ByteSize(sentence) > maxBytes ? hardSliceByBytes(sentence, maxBytes) : [sentence];
+    for (const piece of pieces) {
+      const limit = chunks.length === 0 && firstChunkMaxBytes ? Math.min(firstChunkMaxBytes, maxBytes) : maxBytes;
+      const pieceBytes = getUtf8ByteSize(piece);
+      if (current && currentBytes + pieceBytes > limit) flush();
+      current += piece;
+      currentBytes += pieceBytes;
+      if (currentBytes >= limit) flush();
+    }
+  }
+  flush();
+  return chunks;
+}
+
+/**
+ * 在原文中定位一段"渲染层选中的文字"（阅读视图的选区拿不到编辑器坐标，
+ * 只能拿到纯文本）。渲染后的文本与原文可能因 Markdown 语法符号不完全一致，
+ * 因此按"全文 → 首行 → 逐级缩短的前缀"依次尝试匹配。
+ * @returns 原文中的字符偏移；找不到返回 -1
+ */
+export function locateTextInContent(content: string, selectedText: string, searchFrom = 0): number {
+  const sel = selectedText.trim();
+  if (!sel) return -1;
+
+  const candidates: string[] = [sel];
+  const firstLine = sel.split('\n')[0].trim();
+  if (firstLine && firstLine !== sel) candidates.push(firstLine);
+  for (const n of [40, 20, 10, 6, 4]) {
+    if (firstLine.length > n) candidates.push(firstLine.slice(0, n));
+  }
+
+  for (const candidate of candidates) {
+    const idx = content.indexOf(candidate, searchFrom);
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
